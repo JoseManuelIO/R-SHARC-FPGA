@@ -1,72 +1,65 @@
 # Archivo: scripts/run_closed_loop.py
-# Fecha de registro: 2026-11-27 (Europe/Madrid)
+# Fecha de registro: 2026-11-30 (Europe/Madrid)
 # Base Git: 28359b8f72ef864c0e8770d5b15ef17983fa8a33
-# Cambios acumulados: Contrato de profiling, validacion de referencia y seleccion/verificacion del grupo A/B del runner.
-# SHA256 del archivo resultante: 63b1b5cf0a4c7a5b36bd32137485b93e66d8abdf5eda45ff0c68827744a51997
+# Cambios acumulados: Profiling, referencias, grupos A/B, ISA RVV/Zicntr y rechazo RVV en runner escalar.
+# SHA256 del archivo resultante: 675ce2d470b150cc90cb489528bdbfdff077dccd6c5a0ff5efbb9cc9b55eda27
 
 diff --git a/scripts/run_closed_loop.py b/scripts/run_closed_loop.py
-index f981595..c8955cb 100644
 --- a/scripts/run_closed_loop.py
 +++ b/scripts/run_closed_loop.py
-@@ -371,7 +371,7 @@ def execute_pair(command, args, environment, out, manifest):
- def channel_hashes():
-     return {name: sha(ROOT / "src" / name) for name in (
-         "acc/acc_channel.hpp", "acc/ACC_Step_Types.h", "acc/acc_capture.hpp",
+@@ -374 +374 @@
 -        "cartpole/cartpole_channel.hpp")}
 +        "cartpole/cartpole_channel.hpp", "common/cva6_profile.h")}
- 
- 
- def prepare_runner(args):
-@@ -414,10 +414,13 @@ def prepare_runner(args):
-     require(not build.is_relative_to(out), "Runner destination contains source build")
-     shutil.copytree(build, out, symlinks=True)
-     patched = out / "ariane_tb_mpc.cpp"
+@@ -417 +417,3 @@
 -    patched.write_text(text)
 +    # El puente debe validar los mismos selectores que el firmware.
 +    group_id = {"A": 1, "B": 2}[args.profile_group]
 +    patched.write_text(f"#define RSHARC_CVA6_PROFILE_GROUP {group_id}\n" + text)
-     for name in ("acc_channel.hpp", "ACC_Step_Types.h", "acc_capture.hpp"):
-         shutil.copy2(ROOT / "src/acc" / name, out / name)
-     shutil.copy2(ROOT / "src/cartpole/cartpole_channel.hpp", out / "cartpole_channel.hpp")
+@@ -420,0 +423 @@
 +    shutil.copy2(ROOT / "src/common/cva6_profile.h", out / "cva6_profile.h")
-     shutil.copy2(ROOT / "scripts/cva6_bridge.hpp", out / "cva6_bridge.hpp")
-     # Existing dump-enabled testbenches may include this header as well.
-     for header in source.parent.glob("*.hpp"):
-@@ -436,6 +439,7 @@ def prepare_runner(args):
-         "original_runner_sha256": sha(build / "Variane_testharness"),
-         "runner_sha256": sha(out / "Variane_testharness"),
-         "bridge_sha256": sha(ROOT / "scripts/cva6_bridge.hpp"),
+@@ -438,0 +442 @@
 +        "profile_group": args.profile_group,
-         "channel_sha256": channel_hashes(), "command": command,
-         "max_cycles_limit": max_cycles_limit,
-         "generated_counters_sha256": sha(build / "Variane_testharness___024root.h"),
-@@ -445,6 +449,8 @@ def prepare_runner(args):
- 
- def run(args):
-     require(not args.exact or args.reference is not None, "--exact requires --reference")
+@@ -445,0 +450,13 @@
++def cartpole_execution_isa(build_config):
++    """Select Spike ISA from the ELF's build configuration, including old scalar builds."""
++    config = dict(line.split("=", 1) for line in build_config.splitlines()
++                  if line.startswith(("CARTPOLE_RVV=", "CARTPOLE_SPIKE_ISA=")))
++    rvv = config.get("CARTPOLE_RVV", "0")
++    require(rvv in ("0", "1"), "Invalid CARTPOLE_RVV in ELF build-config.txt")
++    legacy = "rv64gcv_zvl256b" if rvv == "1" else "rv64gc"
++    expected = "rv64gcv_zicntr_zvl256b" if rvv == "1" else "rv64gc_zicntr"
++    require(config.get("CARTPOLE_SPIKE_ISA", expected).lower() in (expected, legacy),
++            "CARTPOLE_SPIKE_ISA does not match CARTPOLE_RVV in ELF build-config.txt")
++    return rvv == "1", expected
++
++
+@@ -447,0 +465,2 @@
 +    require(args.reference is None or args.reference.is_file(),
 +            "Reference capture not found or not a file: " + str(args.reference))
-     elf, out = args.elf.resolve(), args.out.resolve()
-     cartpole = args.controller == "cartpole"
-     plant = ROOT / "src/dynamics" / (args.controller + ".py")
-@@ -487,6 +493,12 @@ def run(args):
-                     provenance["bridge_sha256"] == sha(ROOT / "scripts/cva6_bridge.hpp") and
-                     provenance["channel_sha256"] == channel_hashes(),
-                     "Runner/channel changed: regenerate the shared MPC runner")
+@@ -449,0 +469,6 @@
++    build_config = (elf.parent / "build-config.txt").read_text()
++    rvv, spike_isa = cartpole_execution_isa(build_config) if cartpole else (False, "rv64gc_zicntr")
++    # Refuse incompatible execution before touching any existing results or starting the plant.
++    require(not rvv or args.mode != "verilator",
++            "The current CVA6 runner is scalar and cannot execute a CartPole RVV ELF")
++    require(not rvv or args.mode != "x86", "A CartPole RVV ELF cannot run in x86 mode")
+@@ -465 +490 @@
+-                "build_config": (elf.parent / "build-config.txt").read_text(),
++                "build_config": build_config,
+@@ -466,0 +492,2 @@
++    if cartpole:
++        manifest["cartpole_rvv"] = rvv
+@@ -477 +504 @@
+-            command = [args.spike, "--isa=RV64GC", "--priv=m",
++            command = [args.spike, "--isa=" + spike_isa, "--priv=m",
+@@ -478,0 +506 @@
++            manifest["spike_isa"] = spike_isa
+@@ -489,0 +518,6 @@
 +            profile_group = next((line.split("=", 1)[1]
 +                                  for line in manifest["build_config"].splitlines()
 +                                  if line.startswith("CARTPOLE_PROFILE_GROUP=")), "B")
 +            require(provenance.get("profile_group", "B") == profile_group,
 +                    "Runner HPM group mismatch: regenerate with CARTPOLE_PROFILE_GROUP=" + profile_group)
 +            manifest["profile_group"] = profile_group
-             require(1 <= args.max_cycles <= provenance["max_cycles_limit"] and 0 <= args.seed <= 4294967295,
-                     "Runner cycle/seed parameters outside supported range")
-             syms = symbols(elf, args.prefix, args.controller)
-@@ -573,6 +585,7 @@ def main():
-     prepare.add_argument("--source", type=Path, required=True)
-     prepare.add_argument("--runner-build", type=Path, required=True)
-     prepare.add_argument("--out", type=Path, required=True)
+@@ -575,0 +610 @@
 +    prepare.add_argument("--profile-group", choices=("A", "B"), default="B")
-     plant = sub.add_parser("plant")
-     plant.add_argument("--steps", type=int, required=True)
-     plant.add_argument("--out", type=Path, required=True)

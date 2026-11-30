@@ -1,14 +1,46 @@
 # Archivo: Makefile
-# Fecha de registro: 2026-11-27 (Europe/Madrid)
+# Fecha de registro: 2026-11-30 (Europe/Madrid)
 # Base Git: 28359b8f72ef864c0e8770d5b15ef17983fa8a33
-# Cambios acumulados: Instrumentacion off/cycles/full, seleccion A/B coherente y referencia opcional.
-# SHA256 del archivo resultante: 7042d0287436c6cbfc4d72c7810f4a6f05ce330dc053a48c16b6939eb7fbd936
+# Cambios acumulados: Profiling, RVV DOT/AXPY/COLBLOCK, memoria64 opcional, selector SLSQP_UNROLL y pruebas.
+# SHA256 del archivo resultante: 35583feb4dbf45de7f750c9844cf7b5bca509853a474ee30535b601751e4362e
 
 diff --git a/Makefile b/Makefile
-index bc312b1..74a8dc1 100644
+index bc312b1..2fd0815 100644
 --- a/Makefile
 +++ b/Makefile
-@@ -9,0 +10,10 @@ PROFILE ?= spike
+@@ -9,0 +10,42 @@ PROFILE ?= spike
++CARTPOLE_MEMORY64 ?= 0
++CARTPOLE_SLSQP_UNROLL ?= 1
++ifeq ($(filter $(CARTPOLE_MEMORY64),0 1),)
++$(error CARTPOLE_MEMORY64 debe ser 0 o 1)
++endif
++ifeq ($(filter $(CARTPOLE_SLSQP_UNROLL),0 1),)
++$(error CARTPOLE_SLSQP_UNROLL debe ser 0 o 1)
++endif
++ifeq ($(CARTPOLE_MEMORY64),1)
++ifeq ($(PROFILE),x86)
++$(error CARTPOLE_MEMORY64=1 requiere CartPole bare metal)
++endif
++endif
++CARTPOLE_RVV ?= 0
++ifneq ($(CARTPOLE_RVV),0)
++ifneq ($(CARTPOLE_RVV),1)
++$(error CARTPOLE_RVV debe ser 0 o 1)
++endif
++ifeq ($(PROFILE),x86)
++$(error CARTPOLE_RVV=1 requiere un perfil RISC-V)
++endif
++endif
++CARTPOLE_SPIKE_ISA := $(if $(filter 1,$(CARTPOLE_RVV)),rv64gcv_zicntr_zvl256b,rv64gc_zicntr)
++CARTPOLE_COLBLOCK ?= 0
++ifneq ($(CARTPOLE_COLBLOCK),0)
++ifneq ($(CARTPOLE_COLBLOCK),1)
++$(error CARTPOLE_COLBLOCK debe ser 0 o 1)
++endif
++ifneq ($(CARTPOLE_RVV),1)
++$(error CARTPOLE_COLBLOCK=1 requiere CARTPOLE_RVV=1)
++endif
++endif
 +CARTPOLE_PROFILE_GROUP ?= B
 +ifeq ($(filter $(CARTPOLE_PROFILE_GROUP),A B),)
 +$(error CARTPOLE_PROFILE_GROUP debe ser A o B)
@@ -19,50 +51,168 @@ index bc312b1..74a8dc1 100644
 +$(error CARTPOLE_PROFILE_REGIONS debe ser off, cycles o full)
 +endif
 +REGION_MODE := $(if $(filter off,$(CARTPOLE_PROFILE_REGIONS)),0,$(if $(filter cycles,$(CARTPOLE_PROFILE_REGIONS)),1,2))
-@@ -143 +153,2 @@ prepare-runner:
+@@ -143 +185,2 @@ prepare-runner:
 -	  --runner-build "$(CVA6_BUILD)" --out "$(CVA6_RUNNER_DIR)"
 +	  --runner-build "$(CVA6_BUILD)" --out "$(CVA6_RUNNER_DIR)" \
 +	  --profile-group "$(CARTPOLE_PROFILE_GROUP)"
-@@ -173,0 +185,2 @@ $(CONFIG): FORCE
+@@ -158,0 +202,6 @@ help:
++	  'Cartpole: CARTPOLE_RVV=0|1 (solo DOT/AXPY; RVV requiere hardware compatible).' \
++	  '          CARTPOLE_COLBLOCK=1 activa ademas bloques de columnas con RVV=1.' \
++	  '          CARTPOLE_MEMORY64=0|1 activa memcpy/memset escalares de 64 bits (defecto 0).' \
++	  '          CARTPOLE_SLSQP_UNROLL=0|1 controla desenrollamiento solo en SLSQP (defecto 1).' \
++	  'make check-cartpole-rvv            Validar kernels y H12 en Spike RVV (VLEN=256).' \
++	  'make check-cartpole-memory64       Validar memoria en host y Spike RV64GC.' \
+@@ -173,0 +223,10 @@ $(CONFIG): FORCE
 +	      'CARTPOLE_PROFILE_GROUP=$(CARTPOLE_PROFILE_GROUP)' \
 +	      'CARTPOLE_PROFILE_REGIONS=$(CARTPOLE_PROFILE_REGIONS)' \
-@@ -187 +200 @@ $(ACC_CONFIG): $(CONFIG) FORCE
++	      'CARTPOLE_RVV=$(CARTPOLE_RVV)' \
++	      'CARTPOLE_COLBLOCK=$(CARTPOLE_COLBLOCK)' \
++	      'CARTPOLE_MEMORY64=$(CARTPOLE_MEMORY64)' \
++	      'CARTPOLE_SLSQP_UNROLL=$(CARTPOLE_SLSQP_UNROLL)' \
++	      'CARTPOLE_MEMORY64_CFLAGS=$(CARTPOLE_MEMORY64_CFLAGS)' \
++	      'CARTPOLE_SPIKE_ISA=$(CARTPOLE_SPIKE_ISA)' \
++	      'NLOPT_CFLAGS=$(NLOPT_CFLAGS)' \
++	      'NLOPT_SLSQP_FLAGS=$(NLOPT_SLSQP_FLAGS)' \
+@@ -187 +246 @@ $(ACC_CONFIG): $(CONFIG) FORCE
 -$(LIBMPC_STAMP): $(LIBMPC_INPUTS) scripts/patches/libmpc-baremetal.patch Makefile
 +$(LIBMPC_STAMP): $(LIBMPC_INPUTS) scripts/patches/libmpc-baremetal.patch scripts/patches/libmpc-regions.patch Makefile
-@@ -192,0 +206 @@ $(LIBMPC_STAMP): $(LIBMPC_INPUTS) scripts/patches/libmpc-baremetal.patch Makefil
+@@ -192,0 +252 @@ $(LIBMPC_STAMP): $(LIBMPC_INPUTS) scripts/patches/libmpc-baremetal.patch Makefil
 +	$(Q)"$(PATCH)" --batch --fuzz=0 -p1 -d "$(LIBMPC_DIR)" -i "$(CURDIR)/scripts/patches/libmpc-regions.patch"
-@@ -252,0 +267,8 @@ NLOPT_INPUTS := $(shell find external/nlopt -type f)
-+NLOPT_SOURCE := $(CURDIR)/external/nlopt
-+NLOPT_CFLAGS := $(ARCH_FLAGS) $(FP_FLAGS)
-+ifeq ($(PROFILE),verilator)
+@@ -252,0 +313,17 @@ NLOPT_INPUTS := $(shell find external/nlopt -type f)
 +NLOPT_SOURCE := $(BUILD)/nlopt-src
++NLOPT_CFLAGS := $(ARCH_FLAGS) $(FP_FLAGS) -funroll-loops
++NLOPT_SLSQP_FLAGS := $(if $(filter-out x86,$(PROFILE)),-fno-tree-vectorize -mstringop-strategy=scalar)
++ifeq ($(CARTPOLE_SLSQP_UNROLL),0)
++NLOPT_SLSQP_FLAGS += -fno-unroll-loops
++endif
++ifeq ($(CARTPOLE_RVV),1)
++NLOPT_SLSQP_FLAGS += -march=rv64gcv -DRSHARC_CARTPOLE_RVV=1
++endif
++ifeq ($(CARTPOLE_COLBLOCK),1)
++NLOPT_SLSQP_FLAGS += -DRSHARC_CARTPOLE_COLBLOCK=1
++endif
++ifeq ($(PROFILE),verilator)
 +NLOPT_CFLAGS += -I$(CURDIR)/src/common -DRSHARC_CVA6_PROFILE_ENABLE=1
 +NLOPT_CFLAGS += -DRSHARC_CVA6_REGION_MODE=$(REGION_MODE)
 +NLOPT_CFLAGS += -DRSHARC_CVA6_PROFILE_GROUP=$(PROFILE_GROUP_ID)
 +endif
-@@ -262 +284 @@ nlopt: $(NLOPT_LIB)
+@@ -262 +339 @@ nlopt: $(NLOPT_LIB)
 -$(NLOPT_CONFIGURED): $(CONFIG) Makefile external/nlopt/CMakeLists.txt
-+$(NLOPT_CONFIGURED): $(CONFIG) Makefile external/nlopt/CMakeLists.txt $(if $(filter verilator,$(PROFILE)),$(NLOPT_INPUTS) scripts/patches/nlopt-regions.patch src/common/cva6_profile.h,)
-@@ -265 +287,7 @@ $(NLOPT_CONFIGURED): $(CONFIG) Makefile external/nlopt/CMakeLists.txt
++$(NLOPT_CONFIGURED): $(CONFIG) Makefile $(NLOPT_INPUTS) scripts/patches/nlopt-regions.patch scripts/patches/nlopt-rvv-dot-axpy.patch src/cartpole/rvv/kernels.h src/common/cva6_profile.h
+@@ -265 +342,6 @@ $(NLOPT_CONFIGURED): $(CONFIG) Makefile external/nlopt/CMakeLists.txt
 -	$(Q)"$(CMAKE)" -S external/nlopt -B "$(NLOPT_BUILD)" -G "Unix Makefiles" \
-+ifeq ($(PROFILE),verilator)
 +	$(Q)rm -rf -- "$(NLOPT_SOURCE)"
 +	$(Q)mkdir -p "$(NLOPT_SOURCE)"
 +	$(Q)cp -R external/nlopt/. "$(NLOPT_SOURCE)/"
 +	$(Q)"$(PATCH)" --batch --fuzz=0 -p1 -d "$(NLOPT_SOURCE)" -i "$(CURDIR)/scripts/patches/nlopt-regions.patch"
-+endif
++	$(Q)"$(PATCH)" --batch --fuzz=0 -p1 -d "$(NLOPT_SOURCE)" -i "$(CURDIR)/scripts/patches/nlopt-rvv-dot-axpy.patch"
 +	$(Q)"$(CMAKE)" -S "$(NLOPT_SOURCE)" -B "$(NLOPT_BUILD)" -G "Unix Makefiles" \
-@@ -269 +297 @@ $(NLOPT_CONFIGURED): $(CONFIG) Makefile external/nlopt/CMakeLists.txt
+@@ -269 +351 @@ $(NLOPT_CONFIGURED): $(CONFIG) Makefile external/nlopt/CMakeLists.txt
 -	  -DCMAKE_C_FLAGS="$(ARCH_FLAGS) $(FP_FLAGS)" \
 +	  -DCMAKE_C_FLAGS="$(NLOPT_CFLAGS)" \
-@@ -329,0 +358,4 @@ CARTPOLE_DEFINES += -DRSHARC_BAREMETAL_DISABLE_CONSOLE -DRSHARC_CARTPOLE_CVA6_CH
+@@ -273,0 +356,4 @@ $(NLOPT_CONFIGURED): $(CONFIG) Makefile external/nlopt/CMakeLists.txt
++	  -DRSHARC_CARTPOLE_RVV:BOOL=$(CARTPOLE_RVV) \
++	  -DRSHARC_CARTPOLE_COLBLOCK:BOOL=$(CARTPOLE_COLBLOCK) \
++	  -DRSHARC_CARTPOLE_SLSQP_UNROLL:BOOL=$(CARTPOLE_SLSQP_UNROLL) \
++	  -DRSHARC_RVV_INCLUDE_DIR:PATH="$(CURDIR)/src/cartpole/rvv" \
+@@ -294 +380,34 @@ $(NLOPT_LIB): $(NLOPT_CONFIGURED) $(NLOPT_INPUTS)
+-# Servicio Cartpole escalar: misma configuracion en x86, Spike y CVA6.
++# Validacion aislada: H12 original y parcheada en el mismo ELF de prueba.
++CARTPOLE_RVV_CHECK_DIR := $(BUILD)/cartpole-rvv-check
++CARTPOLE_RVV_CHECK_ELF := $(CARTPOLE_RVV_CHECK_DIR)/kernel_check.elf
++CARTPOLE_RVV_CHECK_FLAGS := $(ARCH_FLAGS) $(FP_FLAGS) -O2 -DNDEBUG $(if $(filter 1,$(CARTPOLE_SLSQP_UNROLL)),-funroll-loops,) \
++                            -fno-tree-vectorize -mstringop-strategy=scalar \
++                            -ffunction-sections -fdata-sections
++CARTPOLE_RVV_CHECK_INCLUDES := -I"$(NLOPT_BUILD)" -Iexternal/nlopt/src/api \
++                               -Iexternal/nlopt/src/util -Isrc/cartpole/rvv
++
++.PHONY: check-cartpole-rvv
++check-cartpole-rvv:
++	+$(Q)$(MAKE) PROFILE=spike CARTPOLE_RVV=1 BUILD_DIR="$(BUILD)" "$(CARTPOLE_RVV_CHECK_ELF)"
++	$(Q)"$(SPIKE)" --isa=rv64gcv_zicntr_zvl256b --priv=m -m0x80000000:0x10000000 "$(CARTPOLE_RVV_CHECK_ELF)"
++
++$(CARTPOLE_RVV_CHECK_ELF): $(NLOPT_CONFIGURED) tests/cartpole_rvv/kernel_check.c tests/cartpole_rvv/h12_check.c src/cartpole/rvv/kernels.h src/baremetal/start.S src/baremetal/runtime.cpp src/baremetal/heap.cpp src/baremetal/linker.ld Makefile
++	$(Q)mkdir -p "$(CARTPOLE_RVV_CHECK_DIR)"
++	$(Q)"$(RV_CC)" $(CARTPOLE_RVV_CHECK_FLAGS) $(CARTPOLE_RVV_CHECK_INCLUDES) \
++	  -Iexternal/nlopt/src/algs/slsqp -Dnlopt_slsqp=scalar_nlopt_slsqp \
++	  -c tests/cartpole_rvv/h12_check.c -o "$(CARTPOLE_RVV_CHECK_DIR)/scalar.o"
++	$(Q)"$(RV_CC)" $(CARTPOLE_RVV_CHECK_FLAGS) -march=rv64gcv $(CARTPOLE_RVV_CHECK_INCLUDES) \
++	  -I"$(NLOPT_SOURCE)/src/algs/slsqp" -DRSHARC_CARTPOLE_RVV=1 \
++	  -DRSHARC_CARTPOLE_COLBLOCK=$(CARTPOLE_COLBLOCK) -Dnlopt_slsqp=vector_nlopt_slsqp \
++	  -c tests/cartpole_rvv/h12_check.c -o "$(CARTPOLE_RVV_CHECK_DIR)/vector.o"
++	$(Q)"$(RV_CC)" $(CARTPOLE_RVV_CHECK_FLAGS) -march=rv64gcv $(CARTPOLE_RVV_CHECK_INCLUDES) \
++	  -DRSHARC_CARTPOLE_COLBLOCK=$(CARTPOLE_COLBLOCK) \
++	  -c tests/cartpole_rvv/kernel_check.c -o "$(CARTPOLE_RVV_CHECK_DIR)/check.o"
++	$(Q)"$(RV_CXX)" $(CARTPOLE_RVV_CHECK_FLAGS) -march=rv64gcv -DRSHARC_CARTPOLE_RVV=1 \
++	  -nostdlib -static -Wl,--gc-sections -Wl,-T,src/baremetal/linker.ld \
++	  src/baremetal/start.S src/baremetal/runtime.cpp src/baremetal/heap.cpp \
++	  "$(CARTPOLE_RVV_CHECK_DIR)/check.o" "$(CARTPOLE_RVV_CHECK_DIR)/scalar.o" \
++	  "$(CARTPOLE_RVV_CHECK_DIR)/vector.o" -o "$@" \
++	  -Wl,--start-group -lm -lc -lgcc -Wl,--end-group
++
++# Servicio Cartpole: misma configuracion en x86, Spike y CVA6.
+@@ -319,0 +439,5 @@ CARTPOLE_LIBS := -Wl,--start-group "$(NLOPT_LIB)" -lm -Wl,--end-group
++CARTPOLE_LINK_ARCH_FLAGS := $(ARCH_FLAGS)
++ifeq ($(CARTPOLE_RVV),1)
++CARTPOLE_LINK_ARCH_FLAGS := -march=rv64gcv -mabi=lp64d -mcmodel=medany
++CARTPOLE_DEFINES += -DRSHARC_CARTPOLE_RVV=1
++endif
+@@ -321,0 +446,3 @@ CARTPOLE_SOURCES += src/baremetal/start.S src/baremetal/runtime.cpp src/baremeta
++ifeq ($(CARTPOLE_MEMORY64),1)
++CARTPOLE_SOURCES += src/baremetal/memory64.c
++endif
+@@ -323 +450 @@ CARTPOLE_DEFINES += -DRSHARC_ENABLE_UNWIND=1
+-CARTPOLE_LDFLAGS += $(ARCH_FLAGS) -nostdlib -static \
++CARTPOLE_LDFLAGS += $(CARTPOLE_LINK_ARCH_FLAGS) -nostdlib -static \
+@@ -329,0 +457,4 @@ CARTPOLE_DEFINES += -DRSHARC_BAREMETAL_DISABLE_CONSOLE -DRSHARC_CARTPOLE_CVA6_CH
 +CARTPOLE_DEFINES += -DRSHARC_CVA6_PROFILE_ENABLE=1
 +CARTPOLE_DEFINES += -DRSHARC_CVA6_REGION_MODE=$(REGION_MODE)
 +CARTPOLE_DEFINES += -DRSHARC_CVA6_PROFILE_GROUP=$(PROFILE_GROUP_ID)
 +CARTPOLE_INCLUDES := $(filter-out -Iexternal/libmpc/include,$(CARTPOLE_INCLUDES)) -I"$(LIBMPC_DIR)/include"
-@@ -352 +384 @@ $(CARTPOLE_CONFIG_HEADER): src/cartpole/config.json Makefile
+@@ -352 +483 @@ $(CARTPOLE_CONFIG_HEADER): src/cartpole/config.json Makefile
 -$(CARTPOLE_OBJECTS): $(CARTPOLE_CONFIG_HEADER) $(CARTPOLE_CONFIG) $(NLOPT_LIB) Makefile
 +$(CARTPOLE_OBJECTS): $(CARTPOLE_CONFIG_HEADER) $(CARTPOLE_CONFIG) $(NLOPT_LIB) $(if $(filter verilator,$(PROFILE)),$(LIBMPC_STAMP),) Makefile
-@@ -393 +425 @@ run-cartpole-current: cartpole
+@@ -363,0 +495,8 @@ $(CARTPOLE_DIR)/obj/%.o: %.S
++# Solo estas rutinas: evitar que GCC convierta sus bucles en llamadas recursivas.
++CARTPOLE_MEMORY64_CFLAGS := $(ARCH_FLAGS) -O2 -fno-builtin -fno-tree-loop-distribute-patterns \
++                          -ffunction-sections -fdata-sections
++$(CARTPOLE_DIR)/obj/src/baremetal/memory64.o: src/baremetal/memory64.c
++	@printf 'CC %s\n' "$<"
++	$(Q)mkdir -p "$(@D)"
++	$(Q)"$(RV_CC)" $(CARTPOLE_MEMORY64_CFLAGS) -MMD -MP -c "$<" -o "$@"
++
+@@ -369,0 +509,25 @@ $(CARTPOLE_ELF): $(CARTPOLE_OBJECTS) $(NLOPT_LIB) $(if $(filter-out x86,$(PROFIL
++# Los simbolos se renombran en el test para no reemplazar la libc del host.
++.PHONY: check-cartpole-memory64
++check-cartpole-memory64:
++	$(Q)test "$(PROFILE)" != x86 || { printf '%s\n' 'Usa PROFILE=spike para esta prueba.' >&2; exit 1; }
++	$(Q)mkdir -p "$(BUILD)/memory64-check"
++	$(Q)"$(HOST_CC)" -O2 -fno-builtin -fno-tree-loop-distribute-patterns \
++	  -g -fsanitize=address,undefined -fno-sanitize-recover=all \
++	  -Dmemcpy=cp_candidate_memcpy -Dmemset=cp_candidate_memset \
++	  -c src/baremetal/memory64.c -o "$(BUILD)/memory64-check/native.o"
++	$(Q)"$(HOST_CC)" -O2 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
++	  -DCP_NATIVE_GUARDS tests/cartpole_memory64/check.c "$(BUILD)/memory64-check/native.o" \
++	  -o "$(BUILD)/memory64-check/native"
++	$(Q)"$(BUILD)/memory64-check/native"
++	$(Q)"$(RV_CC)" $(CARTPOLE_MEMORY64_CFLAGS) \
++	  -Dmemcpy=cp_candidate_memcpy -Dmemset=cp_candidate_memset \
++	  -c src/baremetal/memory64.c -o "$(BUILD)/memory64-check/riscv.o"
++	$(Q)"$(RV_CC)" $(ARCH_FLAGS) -O2 -ffunction-sections -fdata-sections \
++	  -c tests/cartpole_memory64/check.c -o "$(BUILD)/memory64-check/check.o"
++	$(Q)"$(RV_CXX)" $(ARCH_FLAGS) -O2 -ffunction-sections -fdata-sections \
++	  -nostdlib -static -Wl,--gc-sections -Wl,-T,src/baremetal/linker.ld \
++	  src/baremetal/start.S src/baremetal/runtime.cpp src/baremetal/heap.cpp \
++	  "$(BUILD)/memory64-check/check.o" "$(BUILD)/memory64-check/riscv.o" \
++	  -o "$(BUILD)/memory64-check/check.elf" -Wl,--start-group -lc -lgcc -Wl,--end-group
++	$(Q)"$(SPIKE)" --isa=rv64gc_zicntr --priv=m -m0x80000000:0x10000000 "$(BUILD)/memory64-check/check.elf"
++
+@@ -376 +540 @@ run-cartpole:
+-	+$(Q)$(MAKE) PROFILE=x86 run-cartpole-current
++	+$(Q)$(MAKE) PROFILE=x86 CARTPOLE_MEMORY64=0 run-cartpole-current
+@@ -383 +547 @@ run-cartpole-verilator:
+-	+$(Q)$(MAKE) PROFILE=x86 run-cartpole-current
++	+$(Q)$(MAKE) PROFILE=x86 CARTPOLE_MEMORY64=0 run-cartpole-current
+@@ -393 +557 @@ run-cartpole-current: cartpole
 -	  $(if $(filter spike verilator,$(PROFILE)),--reference "$(CARTPOLE_REFERENCE)",)
 +	  $(if $(and $(filter spike verilator,$(PROFILE)),$(strip $(CARTPOLE_REFERENCE))),--reference "$(CARTPOLE_REFERENCE)",)

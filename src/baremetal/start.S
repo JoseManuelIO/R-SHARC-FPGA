@@ -16,8 +16,15 @@ _start:
   addi t0, t0, 8
   j 1b
 2:
+#if defined(RSHARC_CARTPOLE_RVV) && RSHARC_CARTPOLE_RVV
+  li t0, 0x6600
+#else
   li t0, 0x6000
+#endif
   csrs mstatus, t0
+#if defined(RSHARC_CARTPOLE_RVV) && RSHARC_CARTPOLE_RVV
+  csrw fcsr, zero
+#endif
 
   la t0, trap_entry
   csrw mtvec, t0

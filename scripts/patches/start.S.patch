@@ -1,0 +1,19 @@
+# Archivo: src/baremetal/start.S
+# Fecha de registro: 2026-11-30 (Europe/Madrid)
+# Base Git: 28359b8f72ef864c0e8770d5b15ef17983fa8a33
+# Cambios acumulados: Habilitar FS/VS y fcsr solo en CartPole RVV; arranque escalar conservado.
+# SHA256 del archivo resultante: 4756e250d235756c3d58a7cc30c41f3a338ab14b4c5e8ef670b863c857df5e11
+
+diff --git a/src/baremetal/start.S b/src/baremetal/start.S
+--- a/src/baremetal/start.S
++++ b/src/baremetal/start.S
+@@ -18,0 +19,3 @@
++#if defined(RSHARC_CARTPOLE_RVV) && RSHARC_CARTPOLE_RVV
++  li t0, 0x6600
++#else
+@@ -19,0 +23 @@
++#endif
+@@ -20,0 +25,3 @@
++#if defined(RSHARC_CARTPOLE_RVV) && RSHARC_CARTPOLE_RVV
++  csrw fcsr, zero
++#endif

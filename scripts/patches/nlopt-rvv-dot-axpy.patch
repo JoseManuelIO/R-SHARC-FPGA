@@ -1,0 +1,115 @@
+# Archivos de la copia: src/algs/slsqp/slsqp.c y CMakeLists.txt
+# Fecha: 2026-11-30
+# Aplicar DESPUES de nlopt-regions.patch, con patch --fuzz=0 -p1 sobre la copia.
+# Activacion: RSHARC_CARTPOLE_RVV=ON; COLBLOCK opcional con RSHARC_CARTPOLE_COLBLOCK=ON.
+# CMake habilita defines/ISA RVV y selector de desenrollamiento solo en slsqp.c.
+# RSHARC_CARTPOLE_SLSQP_UNROLL=OFF anade -fno-unroll-loops; el resto conserva sus flags.
+# DOT/AXPY: n >= 16. COLBLOCK: seleccion historica mode=2, icv=1, iue=80,
+# ice=85/170, ncv>=16 y m-l1+1>=16. Conserva alternativa y sondas existentes.
+# CP_H12 incluye COLBLOCK; CP_DOT/CP_AXPY solo miden la ruta alternativa.
+# SHA256 slsqp.c entrada: 5271d70c750302a15b8c4fd872cc52442b04e82a445b53ca08f9ac7797de33a6
+# SHA256 slsqp.c resultante: 98744cf9598d5d1cebf7a166752d3c3d7cb72c462cf7afddfc8b8334c2d71bea
+# SHA256 CMakeLists.txt entrada: fe927a224e80fb179f94a7e5e150ce359eef20160ae400de288afd71ae3f4a4c
+# SHA256 CMakeLists.txt resultante: 1123e52dc88aaecb1070e3ccf4370b85e3d117725030d00bbc2fc2b8a41f105e
+
+--- a/src/algs/slsqp/slsqp.c
++++ b/src/algs/slsqp/slsqp.c
+@@ -10,6 +10,9 @@
+ #include <string.h>
+ 
+ #include "slsqp.h"
++#if defined(RSHARC_CARTPOLE_RVV) && RSHARC_CARTPOLE_RVV
++#include "kernels.h"
++#endif
+ #if defined(RSHARC_CVA6_PROFILE_ENABLE) && RSHARC_CVA6_PROFILE_ENABLE
+ #include "cva6_profile.h"
+ #endif
+@@ -270,6 +273,16 @@
+     b = one / b;
+     i2 = 1 - *icv + *ice * (*lpivot - 1);
+     incr = *ice * (*l1 - *lpivot);
++#if defined(RSHARC_CARTPOLE_RVV) && RSHARC_CARTPOLE_RVV && defined(RSHARC_CARTPOLE_COLBLOCK) && RSHARC_CARTPOLE_COLBLOCK
++    /* CP_H12 includes COLBLOCK; CP_DOT/CP_AXPY measure the fallback path. */
++    if (*mode == 2 && *icv == 1 && *iue == 80 &&
++        (*ice == 85 || *ice == 170) && *ncv >= 16 &&
++        (*m - *l1 + 1) >= 16) {
++        rsharc_rvv_h12_apply_cols_f64(*ncv, *lpivot, *l1, *m,
++            *ice, *iue, *up, b, u, c__);
++        goto L80;
++    }
++#endif
+     i__1 = *ncv;
+     for (j = 1; j <= i__1; ++j) {
+ 	i2 += *icv;
+@@ -280,6 +293,13 @@
+ #if defined(RSHARC_CVA6_PROFILE_ENABLE) && RSHARC_CVA6_PROFILE_ENABLE && RSHARC_CVA6_REGION_MODE != 0
+         cp_region_sample dot_begin = cp_region_read();
+ #endif
++#if defined(RSHARC_CARTPOLE_RVV) && RSHARC_CARTPOLE_RVV
++        if (i__2 - *l1 + 1 >= 16) {
++            sm = rsharc_rvv_dot_strided_f64(
++                i__2 - *l1 + 1, &c__[i3], *ice,
++                &u[*l1 * u_dim1 + 1], u_dim1, sm);
++        } else
++#endif
+ 	for (i__ = *l1; i__ <= i__2; ++i__) {
+ 	    sm += c__[i3] * u[i__ * u_dim1 + 1];
+ /* L50: */
+@@ -296,6 +316,13 @@
+ 	i__2 = *m;
+ #if defined(RSHARC_CVA6_PROFILE_ENABLE) && RSHARC_CVA6_PROFILE_ENABLE && RSHARC_CVA6_REGION_MODE != 0
+         cp_region_sample axpy_begin = cp_region_read();
++#endif
++#if defined(RSHARC_CARTPOLE_RVV) && RSHARC_CARTPOLE_RVV
++        if (i__2 - *l1 + 1 >= 16) {
++            rsharc_rvv_axpy_strided_f64(
++                i__2 - *l1 + 1, sm, &u[*l1 * u_dim1 + 1], u_dim1,
++                &c__[i4], *ice);
++        } else
+ #endif
+ 	for (i__ = *l1; i__ <= i__2; ++i__) {
+ 	    c__[i4] += sm * u[i__ * u_dim1 + 1];
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -222,6 +222,41 @@
+ 
+ install (FILES ${NLOPT_HEADERS} DESTINATION ${NLOPT_INSTALL_INCLUDEDIR})
+ 
++# Limit explicit RVV to H12 kernels; keep other sources scalar.
++option(RSHARC_CARTPOLE_RVV "Enable ordered H12 DOT and AXPY RVV kernels" OFF)
++option(RSHARC_CARTPOLE_COLBLOCK "Enable historical H12 column blocking" OFF)
++option(RSHARC_CARTPOLE_SLSQP_UNROLL "Enable SLSQP loop unrolling" ON)
++if(NOT RSHARC_CARTPOLE_SLSQP_UNROLL)
++  set_property(SOURCE src/algs/slsqp/slsqp.c APPEND PROPERTY
++               COMPILE_OPTIONS -fno-unroll-loops)
++endif()
++if(RSHARC_CARTPOLE_COLBLOCK AND NOT RSHARC_CARTPOLE_RVV)
++  message(FATAL_ERROR "COLBLOCK requires RSHARC_CARTPOLE_RVV")
++endif()
++if(RSHARC_CARTPOLE_COLBLOCK)
++  set_property(SOURCE src/algs/slsqp/slsqp.c APPEND PROPERTY
++               COMPILE_DEFINITIONS RSHARC_CARTPOLE_COLBLOCK=1)
++endif()
++set(RSHARC_RVV_INCLUDE_DIR "" CACHE PATH "Directory containing CartPole RVV kernels.h")
++if(CMAKE_SYSTEM_PROCESSOR STREQUAL "riscv64")
++  set_property(SOURCE src/algs/slsqp/slsqp.c APPEND PROPERTY
++               COMPILE_OPTIONS -fno-tree-vectorize -mstringop-strategy=scalar)
++endif()
++if(RSHARC_CARTPOLE_RVV)
++  if(NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "riscv64")
++    message(FATAL_ERROR "CartPole RVV requires a RISC-V target")
++  endif()
++  if(NOT EXISTS "${RSHARC_RVV_INCLUDE_DIR}/kernels.h")
++    message(FATAL_ERROR "Set RSHARC_RVV_INCLUDE_DIR to the CartPole RVV header directory")
++  endif()
++  set_property(SOURCE src/algs/slsqp/slsqp.c APPEND PROPERTY
++               COMPILE_OPTIONS -march=rv64gcv)
++  set_property(SOURCE src/algs/slsqp/slsqp.c APPEND PROPERTY
++               COMPILE_DEFINITIONS RSHARC_CARTPOLE_RVV=1)
++  set_property(SOURCE src/algs/slsqp/slsqp.c APPEND PROPERTY
++               INCLUDE_DIRECTORIES "${RSHARC_RVV_INCLUDE_DIR}")
++endif()
++
+ set (nlopt_lib nlopt)
+ add_library (${nlopt_lib} ${NLOPT_SOURCES})
+ add_dependencies(${nlopt_lib} generate-cpp)

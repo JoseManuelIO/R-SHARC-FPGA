@@ -447,12 +447,31 @@ def prepare_runner(args):
     print("CVA6_RUNNER=" + str(out / "Variane_testharness"))
 
 
+def cartpole_execution_isa(build_config):
+    """Select Spike ISA from the ELF's build configuration, including old scalar builds."""
+    config = dict(line.split("=", 1) for line in build_config.splitlines()
+                  if line.startswith(("CARTPOLE_RVV=", "CARTPOLE_SPIKE_ISA=")))
+    rvv = config.get("CARTPOLE_RVV", "0")
+    require(rvv in ("0", "1"), "Invalid CARTPOLE_RVV in ELF build-config.txt")
+    legacy = "rv64gcv_zvl256b" if rvv == "1" else "rv64gc"
+    expected = "rv64gcv_zicntr_zvl256b" if rvv == "1" else "rv64gc_zicntr"
+    require(config.get("CARTPOLE_SPIKE_ISA", expected).lower() in (expected, legacy),
+            "CARTPOLE_SPIKE_ISA does not match CARTPOLE_RVV in ELF build-config.txt")
+    return rvv == "1", expected
+
+
 def run(args):
     require(not args.exact or args.reference is not None, "--exact requires --reference")
     require(args.reference is None or args.reference.is_file(),
             "Reference capture not found or not a file: " + str(args.reference))
     elf, out = args.elf.resolve(), args.out.resolve()
     cartpole = args.controller == "cartpole"
+    build_config = (elf.parent / "build-config.txt").read_text()
+    rvv, spike_isa = cartpole_execution_isa(build_config) if cartpole else (False, "rv64gc_zicntr")
+    # Refuse incompatible execution before touching any existing results or starting the plant.
+    require(not rvv or args.mode != "verilator",
+            "The current CVA6 runner is scalar and cannot execute a CartPole RVV ELF")
+    require(not rvv or args.mode != "x86", "A CartPole RVV ELF cannot run in x86 mode")
     plant = ROOT / "src/dynamics" / (args.controller + ".py")
     dependencies = python_environment()
     require(out.is_relative_to(ROOT / "build"), "Execution output must be inside build/")
@@ -468,8 +487,10 @@ def run(args):
                 "integrator": "original OdeDynamics.evolve_state / scipy.integrate.solve_ivp defaults",
                 "architecture": "host plant + persistent controller service",
                 "control_calendar": "one solve per sample; new control applied in next interval; no measured delays",
-                "build_config": (elf.parent / "build-config.txt").read_text(),
+                "build_config": build_config,
                 "target_counters_available": args.mode != "x86", "heap_available": args.mode != "x86"}
+    if cartpole:
+        manifest["cartpole_rvv"] = rvv
     write_json(out / "run.json", manifest)
     print("RESULT_DIR=" + str(out), flush=True)
     started = time.monotonic()
@@ -480,8 +501,9 @@ def run(args):
             command = [str(elf)]
         elif args.mode == "spike":
             require(shutil.which(args.spike), "Spike executable not found")
-            command = [args.spike, "--isa=RV64GC", "--priv=m",
+            command = [args.spike, "--isa=" + spike_isa, "--priv=m",
                        "-m0x80000000:0x10000000", str(elf)]
+            manifest["spike_isa"] = spike_isa
         else:
             require(args.runner, "Set CVA6_RUNNER to the shared MPC channel runner")
             runner = shutil.which(args.runner)
