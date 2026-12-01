@@ -18,8 +18,17 @@ uint64_t cp_calls[CP_REGION_COUNT] = {};
 
 #ifdef RSHARC_CARTPOLE_CVA6_CHANNEL
 extern "C" { alignas(64) volatile CartpoleMailbox rsharc_cartpole_mailbox{}; }
-alignas(64) static volatile cva6_region_packet region_packet;
 static_assert(sizeof(cva6_region_packet) == 536);
+static_assert(sizeof(cva6_rvv_region_packet) == 776);
+#if RSHARC_ARA_PROFILE
+static_assert(sizeof(cva6_ara_profile_packet) == 952);
+using CartpoleRegionPacket = cva6_ara_profile_packet;
+#elif RSHARC_CVA6_REGION_MODE == 3
+using CartpoleRegionPacket = cva6_rvv_region_packet;
+#else
+using CartpoleRegionPacket = cva6_region_packet;
+#endif
+alignas(64) static volatile CartpoleRegionPacket region_packet;
 extern "C" std::size_t rsharc_heap_high_water();
 extern "C" std::size_t rsharc_heap_capacity();
 
@@ -65,17 +74,34 @@ static bool send(
     const CartpoleStepOutput& output,
     const cva6_profile_sample& profile)
 {
-  cva6_region_packet packet{};
+  CartpoleRegionPacket wire{};
+#if RSHARC_ARA_PROFILE
+  auto& packet = wire;
+  packet.schema = 5;
+  packet.mode = RSHARC_ARA_PROFILE;
+  packet.region_count = RSHARC_ARA_PROFILE == 2 ? 10 : 0;
+#elif RSHARC_CVA6_REGION_MODE == 3
+  auto& packet = wire.base;
+  packet.schema = 4;
+  for (unsigned r = 0; r < CP_RVV_REGION_COUNT; ++r) {
+    wire.regions[r] = cp_totals[CP_BASE_REGION_COUNT + r];
+    wire.calls[r] = cp_calls[CP_BASE_REGION_COUNT + r];
+  }
+#else
+  auto& packet = wire;
   packet.schema = RSHARC_CVA6_REGION_MODE == 2 ? 1 :
       (RSHARC_CVA6_REGION_MODE == 1 ? 2 : 3);
+#endif
   packet.k = output.k;
   packet.global = profile;
+#if RSHARC_ARA_PROFILE != 1
   for (unsigned i = 0; i < 6; ++i)
     packet.event_ids[i] = cva6_profile_event_ids[i];
-  for (unsigned r = 0; r < CP_REGION_COUNT; ++r) {
+  for (unsigned r = 0; r < (RSHARC_ARA_PROFILE == 2 ? CP_REGION_COUNT : CP_BASE_REGION_COUNT); ++r) {
     packet.regions[r] = cp_totals[r];
     packet.calls[r] = cp_calls[r];
   }
+#endif
   const auto previous = exchange_begin();
 
   const auto* src = reinterpret_cast<const unsigned char*>(&output);
@@ -87,15 +113,15 @@ static bool send(
   }
 
   // La RAM del runner es write-through; publicar la copia con bypass activo.
-  const auto* packet_src = reinterpret_cast<const unsigned char*>(&packet);
+  const auto* packet_src = reinterpret_cast<const unsigned char*>(&wire);
   auto* packet_dst = reinterpret_cast<volatile unsigned char*>(&region_packet);
-  for (std::size_t i = 0; i < sizeof(packet); ++i)
+  for (std::size_t i = 0; i < sizeof(wire); ++i)
     packet_dst[i] = packet_src[i];
   for (unsigned i = 0; i < 7; ++i)
     rsharc_cartpole_mailbox.reserved[i] = 0;
   rsharc_cartpole_mailbox.reserved[1] =
       reinterpret_cast<std::uintptr_t>(&region_packet);
-  rsharc_cartpole_mailbox.reserved[2] = sizeof(packet);
+  rsharc_cartpole_mailbox.reserved[2] = sizeof(wire);
   rsharc_cartpole_mailbox.reserved[0] = CVA6_REGION_MAGIC;
 
   asm volatile("fence rw,rw" ::: "memory");
@@ -200,7 +226,7 @@ int main() {
     const auto config = nlohmann::json::parse(rsharc_cartpole::config_json);
     auto controller = std::make_unique<CartpoleServiceController>(config);
     //se añade al controlador, cambios para contadores de eventods
-#if CVA6_PROFILE_ACTIVE
+#if CVA6_PROFILE_ACTIVE && RSHARC_ARA_PROFILE != 1
     if (!cva6_profile_init()) return 91;
 #endif
     //fin cambios
@@ -221,12 +247,17 @@ int main() {
       // controller->calculateControl(static_cast<int>(k), input.t, state, disturbance);
       // const auto i1 = instret(), c1 = cycle();
       //Inicio cambio contadores de eventos
-#if CVA6_PROFILE_ACTIVE
+#if RSHARC_ARA_PROFILE == 1
+      const auto c0 = cp_ara_cycle();
+#elif CVA6_PROFILE_ACTIVE
       for (unsigned r = 0; r < CP_REGION_COUNT; ++r) {
         cp_totals[r] = {};
         cp_totals[r].available = RSHARC_CVA6_REGION_MODE != 0;
         cp_calls[r] = 0;
       }
+#if RSHARC_ARA_PROFILE == 2
+      cp_ara_wait();
+#endif
       const auto profile_begin = cva6_profile_read();
 #else
       const auto c0 = cycle(), i0 = instret();
@@ -235,7 +266,15 @@ int main() {
       controller->calculateControl(
           static_cast<int>(k), input.t, state, disturbance);
 
-#if CVA6_PROFILE_ACTIVE
+#if RSHARC_ARA_PROFILE == 1
+      const auto c1 = cp_ara_cycle();
+      cva6_profile_sample profile{};
+      profile.available = 1;
+      profile.cycles = c1 - c0;
+#elif CVA6_PROFILE_ACTIVE
+#if RSHARC_ARA_PROFILE == 2
+      cp_ara_wait();
+#endif
       const auto profile_end = cva6_profile_read();
       const auto profile = cva6_profile_delta(
           profile_begin, profile_end);
@@ -272,7 +311,9 @@ int main() {
       // if (!send(output)) return 89;
       if (!send(output, profile)) return 89;
     }
+#if RSHARC_ARA_PROFILE != 1
     cva6_profile_stop();
+#endif
     return 0;
   } catch (const std::exception&) {
     return 90;

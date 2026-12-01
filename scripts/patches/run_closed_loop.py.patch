@@ -1,25 +1,92 @@
 # Archivo: scripts/run_closed_loop.py
-# Fecha de registro: 2026-11-30 (Europe/Madrid)
+# Fecha de registro: 2026-12-01 (Europe/Madrid)
 # Base Git: 28359b8f72ef864c0e8770d5b15ef17983fa8a33
-# Cambios acumulados: Profiling, referencias, grupos A/B, ISA RVV/Zicntr y rechazo RVV en runner escalar.
-# SHA256 del archivo resultante: 675ce2d470b150cc90cb489528bdbfdff077dccd6c5a0ff5efbb9cc9b55eda27
+# Cambios acumulados: Perfilado anterior e integracion de retardos recuperada de Hector.
+# SHA256 del archivo resultante: 2cb66f1c18b2cf4ea1b3716db043749bcfc1a94e2dd4cf9e4cdaf2274db573f4
 
 diff --git a/scripts/run_closed_loop.py b/scripts/run_closed_loop.py
+index f981595..a8fe871 100644
 --- a/scripts/run_closed_loop.py
 +++ b/scripts/run_closed_loop.py
-@@ -374 +374 @@
+@@ -7,0 +8 @@ import argparse
++from fractions import Fraction
+@@ -283,0 +285,30 @@ def comparison_cartpole(observed, reference):
++def advance_with_delay(dynamics, state, applied, command, sample, period, cycles, clock_hz):
++    """Keep the previous force until the result arrives, then sample when idle."""
++    require(cycles > 0 and clock_hz > 0, "Missing controller latency")
++    delay = Fraction(cycles, clock_hz)
++    intervals = math.ceil(delay / period)
++    arrival = sample * period + delay
++    states = []
++    x_at_apply = None
++
++    def evolve(start, end, x, force, disturbance):
++        reached, result = dynamics.evolve_state(float(start), x, force, disturbance, float(end))
++        require(abs(reached - float(end)) <= 1e-12 and
++                all(math.isfinite(value) for value in result[:, 0]), "Plant integration failed")
++        return result
++
++    for idx in range(sample, sample + intervals):
++        start, end = idx * period, (idx + 1) * period
++        disturbance = dynamics.get_exogenous_input(float(start))
++        switch = min(arrival, end)
++        state = evolve(start, switch, state, applied, disturbance)
++        if switch == arrival:
++            x_at_apply = state[:, 0].tolist()
++            if arrival < end:
++                state = evolve(arrival, end, state, command, disturbance)
++        states.append({"sample": idx + 1, "t": float(end), "x": state[:, 0].tolist()})
++    return state, dict(sample_start=sample, sample_end=sample + intervals,
++                       missed_samples=intervals - 1, delay_s=float(delay),
++                       t_apply=float(arrival), x_at_apply=x_at_apply, samples=states)
++
++
+@@ -293,0 +325,4 @@ def run_cartpole_plant(args):
++    clock_hz = args.clock_hz
++    require(clock_hz is None or clock_hz > 0, "Invalid target clock frequency")
++    period = Fraction(str(dt))
++    sample = 0
+@@ -299 +334 @@ def run_cartpole_plant(args):
+-        t = k * dt
++        t = float(sample * period) if clock_hz is not None else k * dt
+@@ -314,5 +349,12 @@ def run_cartpole_plant(args):
+-        # Same sample-time calendar as ACC: use the previous control for this
+-        # interval and apply the newly computed command at the next sample.
+-        tf, xf = dynamics.evolve_state(t, x, applied, w, t + dt)
+-        require(abs(tf - (t + dt)) <= 1e-12 and np.isfinite(xf).all(), "Plant integration failed")
+-        rows.append({"k": k, "t_start": t, "t_end": tf, "x_start": x[:, 0].tolist(),
++        timing = {}
++        if clock_hz is not None:
++            xf, timing = advance_with_delay(dynamics, x, applied, u, sample, period, cycles, clock_hz)
++            sample = timing["sample_end"]
++            tf = float(sample * period)
++            print(f'CARTPOLE_DELAY k={k} cycles={cycles} delay_s={timing["delay_s"]:.9f} '
++                  f't_apply={timing["t_apply"]:.9f} missed_samples={timing["missed_samples"]}',
++                  file=sys.stderr, flush=True)
++        else:
++            tf, xf = dynamics.evolve_state(t, x, applied, w, t + dt)
++            require(abs(tf - (t + dt)) <= 1e-12 and np.isfinite(xf).all(), "Plant integration failed")
++        row = {"k": k, "t_start": t, "t_end": tf, "x_start": x[:, 0].tolist(),
+@@ -323 +365,5 @@ def run_cartpole_plant(args):
+-                     "cycles": cycles, "instret": instret, "heap_peak": peak, "heap_capacity": heap})
++                     "cycles": cycles, "instret": instret, "heap_peak": peak, "heap_capacity": heap, **timing}
++        rows.append(row)
++        if clock_hz is not None:
++            with (args.out / "progress.jsonl").open("a") as progress:
++                progress.write(json.dumps(row, allow_nan=False) + "\n")
+@@ -374 +420 @@ def channel_hashes():
 -        "cartpole/cartpole_channel.hpp")}
 +        "cartpole/cartpole_channel.hpp", "common/cva6_profile.h")}
-@@ -417 +417,3 @@
+@@ -417 +463,3 @@ def prepare_runner(args):
 -    patched.write_text(text)
 +    # El puente debe validar los mismos selectores que el firmware.
 +    group_id = {"A": 1, "B": 2}[args.profile_group]
 +    patched.write_text(f"#define RSHARC_CVA6_PROFILE_GROUP {group_id}\n" + text)
-@@ -420,0 +423 @@
+@@ -420,0 +469 @@ def prepare_runner(args):
 +    shutil.copy2(ROOT / "src/common/cva6_profile.h", out / "cva6_profile.h")
-@@ -438,0 +442 @@
+@@ -438,0 +488 @@ def prepare_runner(args):
 +        "profile_group": args.profile_group,
-@@ -445,0 +450,13 @@
+@@ -445,0 +496,13 @@ def prepare_runner(args):
 +def cartpole_execution_isa(build_config):
 +    """Select Spike ISA from the ELF's build configuration, including old scalar builds."""
 +    config = dict(line.split("=", 1) for line in build_config.splitlines()
@@ -33,33 +100,40 @@ diff --git a/scripts/run_closed_loop.py b/scripts/run_closed_loop.py
 +    return rvv == "1", expected
 +
 +
-@@ -447,0 +465,2 @@
+@@ -447,0 +511,2 @@ def run(args):
 +    require(args.reference is None or args.reference.is_file(),
 +            "Reference capture not found or not a file: " + str(args.reference))
-@@ -449,0 +469,6 @@
+@@ -449,0 +515,9 @@ def run(args):
 +    build_config = (elf.parent / "build-config.txt").read_text()
 +    rvv, spike_isa = cartpole_execution_isa(build_config) if cartpole else (False, "rv64gc_zicntr")
 +    # Refuse incompatible execution before touching any existing results or starting the plant.
 +    require(not rvv or args.mode != "verilator",
 +            "The current CVA6 runner is scalar and cannot execute a CartPole RVV ELF")
++    require(not cartpole or args.mode != "verilator" or
++            "CARTPOLE_PROFILE_REGIONS=rvv" not in build_config.splitlines(),
++            "The RVV region packet requires scripts/run_cartpole_ara_rvv.py")
 +    require(not rvv or args.mode != "x86", "A CartPole RVV ELF cannot run in x86 mode")
-@@ -465 +490 @@
+@@ -465 +539 @@ def run(args):
 -                "build_config": (elf.parent / "build-config.txt").read_text(),
 +                "build_config": build_config,
-@@ -466,0 +492,2 @@
+@@ -466,0 +541,2 @@ def run(args):
 +    if cartpole:
 +        manifest["cartpole_rvv"] = rvv
-@@ -477 +504 @@
+@@ -477 +553 @@ def run(args):
 -            command = [args.spike, "--isa=RV64GC", "--priv=m",
 +            command = [args.spike, "--isa=" + spike_isa, "--priv=m",
-@@ -478,0 +506 @@
+@@ -478,0 +555 @@ def run(args):
 +            manifest["spike_isa"] = spike_isa
-@@ -489,0 +518,6 @@
+@@ -489,0 +567,6 @@ def run(args):
 +            profile_group = next((line.split("=", 1)[1]
 +                                  for line in manifest["build_config"].splitlines()
 +                                  if line.startswith("CARTPOLE_PROFILE_GROUP=")), "B")
 +            require(provenance.get("profile_group", "B") == profile_group,
 +                    "Runner HPM group mismatch: regenerate with CARTPOLE_PROFILE_GROUP=" + profile_group)
 +            manifest["profile_group"] = profile_group
-@@ -575,0 +610 @@
+@@ -575,0 +659 @@ def main():
 +    prepare.add_argument("--profile-group", choices=("A", "B"), default="B")
+@@ -578,0 +663 @@ def main():
++    plant.add_argument("--clock-hz", type=int, help="CartPole clock for simulated computation delays")
+@@ -584,0 +670 @@ def main():
++        require(args.clock_hz is None or args.controller == "cartpole", "--clock-hz requires CartPole")

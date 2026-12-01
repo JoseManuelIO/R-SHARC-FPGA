@@ -2,8 +2,12 @@
 #define RSHARC_CARTPOLE_RVV_KERNELS_H
 #include <stddef.h>
 #include <riscv_vector.h>
+#if defined(RSHARC_ARA_PROFILE) && RSHARC_ARA_PROFILE == 2
+#include "cva6_profile.h"
+#endif
 
-/* Recovered unchanged AXPY, ordered DOT and COLBLOCK kernels, 2026-11-30.
+/* Recovered AXPY, ordered DOT and COLBLOCK kernels, 2026-11-30.
+ * Optional Ara precision probes leave the mathematical operations unchanged.
  * Source: R-SHARC/baremetal/cartpole/rvv/kernels.h
  * Source repository HEAD: 846b0798813468f29c9bd70e7eec4b1078e7fea2
  * Source file SHA256:
@@ -72,6 +76,9 @@ static void rsharc_rvv_h12_apply_cols_f64(int ncv, int pivot, int first,
 {
     for (int j = 1; j <= ncv;) {
         size_t vl = __riscv_vsetvl_e64m1((size_t)(ncv - j + 1));
+#if defined(RSHARC_ARA_PROFILE) && RSHARC_ARA_PROFILE == 2
+        const cp_region_sample accum_begin = cp_rvv_region_read();
+#endif
         int at = j + ice * (pivot - 1);
         vfloat64m1_t cp = __riscv_vle64_v_f64m1(c + at, vl);
         vfloat64m1_t sum = __riscv_vfmul_vf_f64m1(cp, up, vl);
@@ -80,6 +87,12 @@ static void rsharc_rvv_h12_apply_cols_f64(int ncv, int pivot, int first,
             vfloat64m1_t product = __riscv_vfmul_vf_f64m1(row, u[i * iue + 1], vl);
             sum = __riscv_vfadd_vv_f64m1(sum, product, vl);
         }
+#if defined(RSHARC_ARA_PROFILE) && RSHARC_ARA_PROFILE == 2
+        /* Compiler dependency: both vector values must precede the boundary.
+         * No calls/stores to totals while these vectors are live. */
+        __asm__ volatile("" : "+vr"(sum), "+vr"(cp) :: "memory");
+        const cp_region_sample update_begin = cp_rvv_region_read();
+#endif
         /* Scalar H12 skips columns whose unscaled sum is zero. */
         vbool64_t active = __riscv_vmfne_vf_f64m1_b64(sum, 0.0, vl);
         sum = __riscv_vfmul_vf_f64m1(sum, b, vl);
@@ -93,6 +106,11 @@ static void rsharc_rvv_h12_apply_cols_f64(int ncv, int pivot, int first,
             row = __riscv_vfadd_vv_f64m1(row, product, vl);
             __riscv_vse64_v_f64m1_m(active, at_row, row, vl);
         }
+#if defined(RSHARC_ARA_PROFILE) && RSHARC_ARA_PROFILE == 2
+        const cp_region_sample update_end = cp_rvv_region_read();
+        cp_accumulate(CP_COLBLOCK_ACCUM, cp_region_delta(accum_begin, update_begin));
+        cp_accumulate(CP_COLBLOCK_UPDATE, cp_region_delta(update_begin, update_end));
+#endif
         j += (int)vl;
     }
 }

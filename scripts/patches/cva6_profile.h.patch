@@ -1,19 +1,48 @@
 # Archivo: src/common/cva6_profile.h
-# Fecha de registro: 2026-11-27 (Europe/Madrid)
+# Fecha de registro: 2026-12-01 (Europe/Madrid)
 # Base Git: 28359b8f72ef864c0e8770d5b15ef17983fa8a33
-# Cambios acumulados: Regiones off/cycles/full; grupos A/B seleccionables, con B predeterminado.
-# SHA256 del archivo resultante: 728002cec4330d03e5f3578327b2a732bad29675512a1cee382a8a52fb5213a0
+# Cambios acumulados: Grupos A/B, regiones escalares/RVV, fronteras Ara y fases COLBLOCK.
+# SHA256 del archivo resultante: c353540452fdeef385a57c369d076c8963f3ba41980128b3b7fe60c2515acd1b
 
 diff --git a/src/common/cva6_profile.h b/src/common/cva6_profile.h
 new file mode 100644
-index 0000000..e531d97
+index 0000000..a2256ed
 --- /dev/null
 +++ b/src/common/cva6_profile.h
-@@ -0,0 +1,411 @@
+@@ -0,0 +1,508 @@
 +#ifndef RSHARC_CVA6_PROFILE_H
 +#define RSHARC_CVA6_PROFILE_H
 +
 +#include <stdint.h>
++
++/* Explicitly opt in only for the pinned CVA6 + Ara platform. */
++#ifndef RSHARC_ARA_PROFILE
++#define RSHARC_ARA_PROFILE 0
++#endif
++#if RSHARC_ARA_PROFILE < 0 || RSHARC_ARA_PROFILE > 2
++#error "RSHARC_ARA_PROFILE: 0 legacy, 1 minimal, 2 detailed"
++#endif
++
++#if RSHARC_ARA_PROFILE
++/* Ara 34bd3bc: vector CSR requests wait for ara_idle_i in ara_dispatcher.
++ * Read-only vlenb drains vector arithmetic; fence drains pending stores.
++ * This is a platform-specific measurement boundary, NOT an RVV ISA guarantee.
++ * Keep the same boundary in min/detail; its end cost remains in the interval.
++ */
++static inline __attribute__((always_inline)) void cp_ara_wait(void)
++{
++    uint64_t ignored;
++    __asm__ volatile("csrr %0, 0xc22\n\tfence rw,rw"
++                     : "=r"(ignored) :: "memory");
++}
++static inline __attribute__((always_inline)) uint64_t cp_ara_cycle(void)
++{
++    uint64_t value;
++    cp_ara_wait();
++    __asm__ volatile("csrr %0, 0xb00" : "=r"(value) :: "memory");
++    return value;
++}
++#endif
 +
 +/*
 + * Activar expresamente al compilar para CVA6.
@@ -219,14 +248,28 @@ index 0000000..e531d97
 +}
 +
 +/* Acumulados por paso. Las lecturas de entrada son locales a cada llamada. */
-+/* 0: sin sondas internas; 1: solo mcycle; 2: ocho contadores (historico). */
++/* 0: off; 1: mcycle; 2: ocho contadores; 3: mcycle/minstret por ruta RVV. */
 +#ifndef RSHARC_CVA6_REGION_MODE
 +#define RSHARC_CVA6_REGION_MODE 2
 +#endif
-+#if RSHARC_CVA6_REGION_MODE < 0 || RSHARC_CVA6_REGION_MODE > 2
-+#error "RSHARC_CVA6_REGION_MODE debe ser 0, 1 o 2"
++#if RSHARC_CVA6_REGION_MODE < 0 || RSHARC_CVA6_REGION_MODE > 3
++#error "RSHARC_CVA6_REGION_MODE debe ser 0, 1, 2 o 3"
 +#endif
-+enum { CP_LSQ, CP_H12, CP_DOT, CP_AXPY, CP_MODEL_JAC, CP_REGION_COUNT };
++enum {
++    CP_LSQ, CP_H12, CP_DOT, CP_AXPY, CP_MODEL_JAC,
++    CP_DOT_RVV, CP_AXPY_RVV, CP_COLBLOCK, CP_COLBLOCK_ACCUM, CP_COLBLOCK_UPDATE
++};
++enum {
++    CP_BASE_REGION_COUNT = CP_DOT_RVV,
++    CP_RVV_REGION_COUNT = CP_COLBLOCK - CP_DOT_RVV + 1,
++#if RSHARC_ARA_PROFILE == 2
++    CP_REGION_COUNT = CP_COLBLOCK_UPDATE + 1
++#elif RSHARC_CVA6_REGION_MODE == 3
++    CP_REGION_COUNT = CP_BASE_REGION_COUNT + CP_RVV_REGION_COUNT
++#else
++    CP_REGION_COUNT = CP_BASE_REGION_COUNT
++#endif
++};
 +
 +#ifdef __cplusplus
 +extern "C" {
@@ -251,6 +294,40 @@ index 0000000..e531d97
 +{
 +    return end - begin;
 +}
++#elif RSHARC_CVA6_REGION_MODE == 3
++typedef struct {
++    uint64_t cycles;
++    uint64_t instret;
++} cp_region_sample;
++
++static inline cp_region_sample cp_region_read(void)
++{
++    cp_region_sample sample = {0, 0};
++#if CVA6_PROFILE_ACTIVE
++    __asm__ volatile("csrr %0, 0xB00\n\tcsrr %1, 0xB02"
++        : "=r"(sample.cycles), "=r"(sample.instret) :: "memory");
++#endif
++    return sample;
++}
++
++static inline cp_region_sample cp_rvv_region_read(void)
++{
++    /* Ara's memory barrier drains outstanding vector memory operations. */
++#if CVA6_PROFILE_ACTIVE
++#if RSHARC_ARA_PROFILE == 2
++    cp_ara_wait();
++#else
++    __asm__ volatile("fence" ::: "memory");
++#endif
++#endif
++    return cp_region_read();
++}
++
++static inline cp_region_sample cp_region_delta(cp_region_sample begin, cp_region_sample end)
++{
++    cp_region_sample delta = {end.cycles - begin.cycles, end.instret - begin.instret};
++    return delta;
++}
 +#else
 +typedef cva6_profile_sample cp_region_sample;
 +#define cp_region_read cva6_profile_read
@@ -262,6 +339,9 @@ index 0000000..e531d97
 +#if CVA6_PROFILE_ACTIVE
 +#if RSHARC_CVA6_REGION_MODE == 1
 +    cp_totals[region].cycles += delta;
++#elif RSHARC_CVA6_REGION_MODE == 3
++    cp_totals[region].cycles += delta.cycles;
++    cp_totals[region].instret += delta.instret;
 +#else
 +    if (!delta.available) return;
 +    cp_totals[region].available = 1;
@@ -280,13 +360,30 @@ index 0000000..e531d97
 +/* Descriptor en reserved: marca, direccion fisica, tamano; sin cambiar mailbox. */
 +#define CVA6_REGION_MAGIC UINT64_C(0x5253485245473031)
 +typedef struct {
-+    uint64_t schema; /* 1: full, 2: cycles, 3: off; mismo tamano de paquete. */
++    uint64_t schema; /* 1: full, 2: cycles, 3: off, 4: extension RVV. */
 +    uint64_t k;
 +    uint64_t event_ids[6];
 +    cva6_profile_sample global;
-+    cva6_profile_sample regions[CP_REGION_COUNT];
-+    uint64_t calls[CP_REGION_COUNT];
++    cva6_profile_sample regions[CP_BASE_REGION_COUNT];
++    uint64_t calls[CP_BASE_REGION_COUNT];
 +} cva6_region_packet;
++
++typedef struct {
++    cva6_region_packet base; /* En schema 4, DOT y AXPY en base son escalares. */
++    cva6_profile_sample regions[CP_RVV_REGION_COUNT]; /* DOT, AXPY, COLBLOCK. */
++    uint64_t calls[CP_RVV_REGION_COUNT];
++} cva6_rvv_region_packet;
++
++/* Schema 5: identical fixed wire size in min/detail, independent of host macros.
++ * Minimal: only global.cycles is available; instret/events/regions are NOT measured.
++ */
++typedef struct {
++    uint64_t schema, mode, k, region_count;
++    cva6_profile_sample global;
++    uint64_t event_ids[6];
++    cva6_profile_sample regions[10];
++    uint64_t calls[10];
++} cva6_ara_profile_packet;
 +
 +/*
 + * Detener los seis HPM al finalizar el estudio.
@@ -336,11 +433,11 @@ index 0000000..e531d97
 +
 +static inline void cva6_region_log(FILE *stream, const cva6_region_packet *packet)
 +{
-+    static const char *names[CP_REGION_COUNT] = {
++    static const char *names[CP_BASE_REGION_COUNT] = {
 +        "lsq", "h12", "h12_dot", "h12_axpy", "model_jac"
 +    };
 +    if (packet->schema == 3) return;
-+    for (unsigned r = 0; r < CP_REGION_COUNT; ++r) {
++    for (unsigned r = 0; r < CP_BASE_REGION_COUNT; ++r) {
 +        const cva6_profile_sample *sample = &packet->regions[r];
 +        if (packet->schema == 2) {
 +            fprintf(stream,

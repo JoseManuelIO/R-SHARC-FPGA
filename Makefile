@@ -45,10 +45,28 @@ $(error CARTPOLE_PROFILE_GROUP debe ser A o B)
 endif
 PROFILE_GROUP_ID := $(if $(filter A,$(CARTPOLE_PROFILE_GROUP)),1,2)
 CARTPOLE_PROFILE_REGIONS ?= full
-ifeq ($(filter $(CARTPOLE_PROFILE_REGIONS),off cycles full),)
-$(error CARTPOLE_PROFILE_REGIONS debe ser off, cycles o full)
+ifeq ($(filter $(CARTPOLE_PROFILE_REGIONS),off cycles full rvv),)
+$(error CARTPOLE_PROFILE_REGIONS debe ser off, cycles, full o rvv)
 endif
-REGION_MODE := $(if $(filter off,$(CARTPOLE_PROFILE_REGIONS)),0,$(if $(filter cycles,$(CARTPOLE_PROFILE_REGIONS)),1,2))
+ifeq ($(CARTPOLE_PROFILE_REGIONS),rvv)
+ifneq ($(PROFILE),verilator)
+$(error CARTPOLE_PROFILE_REGIONS=rvv requiere PROFILE=verilator y el lanzador de Ara)
+endif
+endif
+REGION_MODE := $(if $(filter off,$(CARTPOLE_PROFILE_REGIONS)),0,$(if $(filter cycles,$(CARTPOLE_PROFILE_REGIONS)),1,$(if $(filter rvv,$(CARTPOLE_PROFILE_REGIONS)),3,2)))
+CARTPOLE_ARA_PROFILE ?= none
+ifeq ($(filter $(CARTPOLE_ARA_PROFILE),none min detail),)
+$(error CARTPOLE_ARA_PROFILE debe ser none, min o detail)
+endif
+ARA_PROFILE_ID := $(if $(filter min,$(CARTPOLE_ARA_PROFILE)),1,$(if $(filter detail,$(CARTPOLE_ARA_PROFILE)),2,0))
+ifneq ($(CARTPOLE_ARA_PROFILE),none)
+ifneq ($(PROFILE):$(CARTPOLE_RVV),verilator:1)
+$(error El profiling preciso requiere PROFILE=verilator CARTPOLE_RVV=1 y el runner Ara)
+endif
+ifneq ($(CARTPOLE_PROFILE_REGIONS),$(if $(filter min,$(CARTPOLE_ARA_PROFILE)),off,rvv))
+$(error El perfil Ara min requiere regiones off; detail requiere regiones rvv)
+endif
+endif
 ACC_STEPS ?= 64
 HOST_CC ?= gcc
 HOST_CXX ?= g++
@@ -203,6 +221,8 @@ help:
 	  '          CARTPOLE_COLBLOCK=1 activa ademas bloques de columnas con RVV=1.' \
 	  '          CARTPOLE_MEMORY64=0|1 activa memcpy/memset escalares de 64 bits (defecto 0).' \
 	  '          CARTPOLE_SLSQP_UNROLL=0|1 controla desenrollamiento solo en SLSQP (defecto 1).' \
+	  '          CARTPOLE_PROFILE_REGIONS=rvv mide ciclos/instrucciones por ruta de H12 en Ara, con o sin RVV.' \
+	  '          CARTPOLE_ARA_PROFILE=min|detail compara sondas en Ara; ver scripts/patches/README_ARA_PRECISION.md.' \
 	  'make check-cartpole-rvv            Validar kernels y H12 en Spike RVV (VLEN=256).' \
 	  'make check-cartpole-memory64       Validar memoria en host y Spike RV64GC.' \
 	  'make clean                        Borrar el BUILD_DIR seleccionado.' \
@@ -222,6 +242,7 @@ $(CONFIG): FORCE
 	      'OSQP_RELEASE_FLAGS=-O2 -DNDEBUG' \
 	      'CARTPOLE_PROFILE_GROUP=$(CARTPOLE_PROFILE_GROUP)' \
 	      'CARTPOLE_PROFILE_REGIONS=$(CARTPOLE_PROFILE_REGIONS)' \
+	      'CARTPOLE_ARA_PROFILE=$(CARTPOLE_ARA_PROFILE)' \
 	      'CARTPOLE_RVV=$(CARTPOLE_RVV)' \
 	      'CARTPOLE_COLBLOCK=$(CARTPOLE_COLBLOCK)' \
 	      'CARTPOLE_MEMORY64=$(CARTPOLE_MEMORY64)' \
@@ -326,6 +347,7 @@ ifeq ($(PROFILE),verilator)
 NLOPT_CFLAGS += -I$(CURDIR)/src/common -DRSHARC_CVA6_PROFILE_ENABLE=1
 NLOPT_CFLAGS += -DRSHARC_CVA6_REGION_MODE=$(REGION_MODE)
 NLOPT_CFLAGS += -DRSHARC_CVA6_PROFILE_GROUP=$(PROFILE_GROUP_ID)
+NLOPT_CFLAGS += -DRSHARC_ARA_PROFILE=$(ARA_PROFILE_ID)
 endif
 
 NLOPT_PLATFORM := -DCMAKE_SYSTEM_NAME=Linux
@@ -457,6 +479,7 @@ CARTPOLE_DEFINES += -DRSHARC_BAREMETAL_DISABLE_CONSOLE -DRSHARC_CARTPOLE_CVA6_CH
 CARTPOLE_DEFINES += -DRSHARC_CVA6_PROFILE_ENABLE=1
 CARTPOLE_DEFINES += -DRSHARC_CVA6_REGION_MODE=$(REGION_MODE)
 CARTPOLE_DEFINES += -DRSHARC_CVA6_PROFILE_GROUP=$(PROFILE_GROUP_ID)
+CARTPOLE_DEFINES += -DRSHARC_ARA_PROFILE=$(ARA_PROFILE_ID)
 CARTPOLE_INCLUDES := $(filter-out -Iexternal/libmpc/include,$(CARTPOLE_INCLUDES)) -I"$(LIBMPC_DIR)/include"
 endif
 CARTPOLE_OBJECTS := $(addprefix $(CARTPOLE_DIR)/obj/,$(addsuffix .o,$(basename $(CARTPOLE_SOURCES))))

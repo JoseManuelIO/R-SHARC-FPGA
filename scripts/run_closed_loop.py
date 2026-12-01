@@ -5,6 +5,7 @@ Capture ABI and historical tolerances come from R-SHARC/scripts/decode_acc_captu
 The CVA6 invocation comes from scripts/hector/run_acc_cva6_closed_loop.sh.
 """
 import argparse
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -281,6 +282,36 @@ def comparison_cartpole(observed, reference):
             "excluded": ["cycles", "instret", "heap_peak", "heap_capacity"]}
 
 
+def advance_with_delay(dynamics, state, applied, command, sample, period, cycles, clock_hz):
+    """Keep the previous force until the result arrives, then sample when idle."""
+    require(cycles > 0 and clock_hz > 0, "Missing controller latency")
+    delay = Fraction(cycles, clock_hz)
+    intervals = math.ceil(delay / period)
+    arrival = sample * period + delay
+    states = []
+    x_at_apply = None
+
+    def evolve(start, end, x, force, disturbance):
+        reached, result = dynamics.evolve_state(float(start), x, force, disturbance, float(end))
+        require(abs(reached - float(end)) <= 1e-12 and
+                all(math.isfinite(value) for value in result[:, 0]), "Plant integration failed")
+        return result
+
+    for idx in range(sample, sample + intervals):
+        start, end = idx * period, (idx + 1) * period
+        disturbance = dynamics.get_exogenous_input(float(start))
+        switch = min(arrival, end)
+        state = evolve(start, switch, state, applied, disturbance)
+        if switch == arrival:
+            x_at_apply = state[:, 0].tolist()
+            if arrival < end:
+                state = evolve(arrival, end, state, command, disturbance)
+        states.append({"sample": idx + 1, "t": float(end), "x": state[:, 0].tolist()})
+    return state, dict(sample_start=sample, sample_end=sample + intervals,
+                       missed_samples=intervals - 1, delay_s=float(delay),
+                       t_apply=float(arrival), x_at_apply=x_at_apply, samples=states)
+
+
 def run_cartpole_plant(args):
     import numpy as np
     sys.path.insert(0, str(ROOT / "src"))
@@ -291,12 +322,16 @@ def run_cartpole_plant(args):
     dynamics = CartPoleDynamics(config)
     dt = float(config["system_parameters"]["sample_time"])
     require(dt > 0 and math.isfinite(dt), "Invalid sample period")
+    clock_hz = args.clock_hz
+    require(clock_hz is None or clock_hz > 0, "Invalid target clock frequency")
+    period = Fraction(str(dt))
+    sample = 0
     x = np.array(config["x0"], dtype=float).reshape(4, 1)
     applied = np.array(config["u0"], dtype=float).reshape(1, 1)
     previous = applied.copy()
     rows = []
     for k in range(args.steps):
-        t = k * dt
+        t = float(sample * period) if clock_hz is not None else k * dt
         w = dynamics.get_exogenous_input(t)
         request = struct.pack("<Q7d", k, t, *x[:, 0], *w[:, 0], *previous[:, 0])
         sys.stdout.buffer.write(request)
@@ -311,16 +346,27 @@ def run_cartpole_plant(args):
         require(index == k and feasible in (0, 1) and cost_available in (0, 1), "Invalid controller reply")
         require(math.isfinite(force) and (not cost_available or math.isfinite(cost)), "Non-finite MPC result")
         u = np.array([[force]])
-        # Same sample-time calendar as ACC: use the previous control for this
-        # interval and apply the newly computed command at the next sample.
-        tf, xf = dynamics.evolve_state(t, x, applied, w, t + dt)
-        require(abs(tf - (t + dt)) <= 1e-12 and np.isfinite(xf).all(), "Plant integration failed")
-        rows.append({"k": k, "t_start": t, "t_end": tf, "x_start": x[:, 0].tolist(),
+        timing = {}
+        if clock_hz is not None:
+            xf, timing = advance_with_delay(dynamics, x, applied, u, sample, period, cycles, clock_hz)
+            sample = timing["sample_end"]
+            tf = float(sample * period)
+            print(f'CARTPOLE_DELAY k={k} cycles={cycles} delay_s={timing["delay_s"]:.9f} '
+                  f't_apply={timing["t_apply"]:.9f} missed_samples={timing["missed_samples"]}',
+                  file=sys.stderr, flush=True)
+        else:
+            tf, xf = dynamics.evolve_state(t, x, applied, w, t + dt)
+            require(abs(tf - (t + dt)) <= 1e-12 and np.isfinite(xf).all(), "Plant integration failed")
+        row = {"k": k, "t_start": t, "t_end": tf, "x_start": x[:, 0].tolist(),
                      "x_end": xf[:, 0].tolist(), "u_controller": [force],
                      "u_applied_start": applied[:, 0].tolist(), "w_start": w[:, 0].tolist(),
                      "solver_status": status, "is_feasible": bool(feasible),
                      "cost_available": bool(cost_available), "cost": cost if cost_available else None,
-                     "cycles": cycles, "instret": instret, "heap_peak": peak, "heap_capacity": heap})
+                     "cycles": cycles, "instret": instret, "heap_peak": peak, "heap_capacity": heap, **timing}
+        rows.append(row)
+        if clock_hz is not None:
+            with (args.out / "progress.jsonl").open("a") as progress:
+                progress.write(json.dumps(row, allow_nan=False) + "\n")
         print(f"CARTPOLE_PLANT_STEP k={k} t={tf:.17g} x={xf[:, 0].tolist()} u={force:.17g} status={status}",
               file=sys.stderr, flush=True)
         x, applied, previous = xf, u.copy(), u.copy()
@@ -471,6 +517,9 @@ def run(args):
     # Refuse incompatible execution before touching any existing results or starting the plant.
     require(not rvv or args.mode != "verilator",
             "The current CVA6 runner is scalar and cannot execute a CartPole RVV ELF")
+    require(not cartpole or args.mode != "verilator" or
+            "CARTPOLE_PROFILE_REGIONS=rvv" not in build_config.splitlines(),
+            "The RVV region packet requires scripts/run_cartpole_ara_rvv.py")
     require(not rvv or args.mode != "x86", "A CartPole RVV ELF cannot run in x86 mode")
     plant = ROOT / "src/dynamics" / (args.controller + ".py")
     dependencies = python_environment()
@@ -611,12 +660,14 @@ def main():
     plant = sub.add_parser("plant")
     plant.add_argument("--steps", type=int, required=True)
     plant.add_argument("--out", type=Path, required=True)
+    plant.add_argument("--clock-hz", type=int, help="CartPole clock for simulated computation delays")
     for command in (execute, compare, plant):
         command.add_argument("--controller", choices=("acc", "cartpole"), default="acc")
     args = parser.parse_args()
     if args.action == "run":
         run(args)
     elif args.action == "plant":
+        require(args.clock_hz is None or args.controller == "cartpole", "--clock-hz requires CartPole")
         if args.controller == "cartpole": run_cartpole_plant(args)
         else: run_plant(args)
     elif args.action == "prepare-runner":

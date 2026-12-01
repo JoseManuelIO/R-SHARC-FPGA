@@ -1,0 +1,2270 @@
+# CartPole / Ara: profiling minimo y detallado, 2026-12-01
+# Base Git: 19f7089f476a0788bf886e6409bdc2f70b2c85e8
+# No incluye los parches acumulados regenerados por separado.
+# min: mcycle global; detail: mcycle/minstret global y 10 regiones, HPM global [1,2,10,14,15,22].
+# Procedencia, limites y lanzamiento: scripts/patches/README_ARA_PRECISION.md
+# SHA256 645fed6ed910dafc3760c111e504b027f4b3097bc1bbd8f3c196be66243e6d28  Makefile
+# SHA256 fc8a514dc7ebfb24d37a7b83006cf5a50d7a649cc6397826991fce153e13d70d  src/cartpole/main.cpp
+# SHA256 9424f750da85cdd342caf92a9077b5f0eb92495790d063fd1a42de47da972940  src/cartpole/rvv/kernels.h
+# SHA256 c353540452fdeef385a57c369d076c8963f3ba41980128b3b7fe60c2515acd1b  src/common/cva6_profile.h
+# SHA256 2cb66f1c18b2cf4ea1b3716db043749bcfc1a94e2dd4cf9e4cdaf2274db573f4  scripts/run_closed_loop.py
+# SHA256 5fac10cdaee7d8455bbab1177253019b55097dabe9bfcdf0090901dbfd55b9d3  scripts/patches/nlopt-rvv-dot-axpy.patch
+# SHA256 9e9ecd091d2ef407140cdf0da9ab9a4244124f3e7406f0b43d81c9675c1b931e  scripts/build_cartpole_ara_runner.sh
+# SHA256 02499e7b5978f36e6c3d3e7557ff8c06c4512d4058fde19a9bc930f82d284c31  scripts/build_cartpole_ara_rvv.sh
+# SHA256 5c60765507c83095fa4e43902e988631bb5d25675f2082cf9a997adbdccdfe3a  scripts/run_cartpole_ara_rvv.py
+# SHA256 fa3a179d9daaa57a48872eeea67a64ed72e49ba9d8396420b00db4165647268c  scripts/run_cartpole_ara_precision.sh
+# SHA256 a6504d7ed880987b7ac73b061e501c9b4e21337662c9896eb986c1af52bbe24b  scripts/compare_ara_precision.py
+# SHA256 c04242dd076b2875c4abd67a6b7d2dedc39268df8c8e3bf8e65b578425459dca  scripts/patches/README_ARA_PRECISION.md
+# SHA256 8f9fe1db9d1a9c3bbd1b4315a49235a14760e64765bfff50e6548469f4cf26f8  src/ara/ara_bridge.hpp
+# SHA256 f93b08c215efda120102ea54715d7ef7517a24d7553e04dd2745624b8f54c4e6  src/ara/ara_cartpole_tb.cpp
+# SHA256 80474e65c2d4c6b381aed6c257fe3a99b59669362b8324d7a7adb509e5101311  src/ara/platform.cpp
+# SHA256 730392a431bb52ee1733627f0a9dd353528881182b366e2d3f316da3cf587f16  src/ara/start.S
+# SHA256 7fd118d82be2abd45e93ecf9c0714175b8985efb946ac2906c9c31cb59717449  tests/ara_precision/bridge_check.cpp
+# SHA256 45c1ce5086ef35ed67e6dd3e925a62da260a4df85e88239e6adcaa654bd7b027  tests/ara_precision/check_kernels.sh
+# SHA256 594a6ce327605ebfb66b3fb09e4fc4942345f87cf92e8165924727c78816bf3e  tests/ara_precision/profile_totals.c
+# SHA256 942f4bbf33d223a60857f52bfed82d10ffd1ede4cff004140345a8a34de27457  tests/ara_precision/stubs/Vara_tb_verilator__Dpi.h
+# SHA256 48526b38667bbff5de257772d5f855d56383808e77817b2f0a3babf975f4e52b  tests/ara_precision/stubs/verilator_sim_ctrl.h
+# SHA256 df94d692d96c92622c21610231a8fdb8eca83e40238709f008ff0d6da8d5a435  tests/ara_precision/test_profiles.py
+
+diff --git a/Makefile b/Makefile
+index 2fd0815..e611b38 100644
+--- a/Makefile
++++ b/Makefile
+@@ -45,10 +45,28 @@ $(error CARTPOLE_PROFILE_GROUP debe ser A o B)
+ endif
+ PROFILE_GROUP_ID := $(if $(filter A,$(CARTPOLE_PROFILE_GROUP)),1,2)
+ CARTPOLE_PROFILE_REGIONS ?= full
+-ifeq ($(filter $(CARTPOLE_PROFILE_REGIONS),off cycles full),)
+-$(error CARTPOLE_PROFILE_REGIONS debe ser off, cycles o full)
++ifeq ($(filter $(CARTPOLE_PROFILE_REGIONS),off cycles full rvv),)
++$(error CARTPOLE_PROFILE_REGIONS debe ser off, cycles, full o rvv)
++endif
++ifeq ($(CARTPOLE_PROFILE_REGIONS),rvv)
++ifneq ($(PROFILE),verilator)
++$(error CARTPOLE_PROFILE_REGIONS=rvv requiere PROFILE=verilator y el lanzador de Ara)
++endif
++endif
++REGION_MODE := $(if $(filter off,$(CARTPOLE_PROFILE_REGIONS)),0,$(if $(filter cycles,$(CARTPOLE_PROFILE_REGIONS)),1,$(if $(filter rvv,$(CARTPOLE_PROFILE_REGIONS)),3,2)))
++CARTPOLE_ARA_PROFILE ?= none
++ifeq ($(filter $(CARTPOLE_ARA_PROFILE),none min detail),)
++$(error CARTPOLE_ARA_PROFILE debe ser none, min o detail)
++endif
++ARA_PROFILE_ID := $(if $(filter min,$(CARTPOLE_ARA_PROFILE)),1,$(if $(filter detail,$(CARTPOLE_ARA_PROFILE)),2,0))
++ifneq ($(CARTPOLE_ARA_PROFILE),none)
++ifneq ($(PROFILE):$(CARTPOLE_RVV),verilator:1)
++$(error El profiling preciso requiere PROFILE=verilator CARTPOLE_RVV=1 y el runner Ara)
++endif
++ifneq ($(CARTPOLE_PROFILE_REGIONS),$(if $(filter min,$(CARTPOLE_ARA_PROFILE)),off,rvv))
++$(error El perfil Ara min requiere regiones off; detail requiere regiones rvv)
++endif
+ endif
+-REGION_MODE := $(if $(filter off,$(CARTPOLE_PROFILE_REGIONS)),0,$(if $(filter cycles,$(CARTPOLE_PROFILE_REGIONS)),1,2))
+ ACC_STEPS ?= 64
+ HOST_CC ?= gcc
+ HOST_CXX ?= g++
+@@ -203,6 +221,8 @@ help:
+ 	  '          CARTPOLE_COLBLOCK=1 activa ademas bloques de columnas con RVV=1.' \
+ 	  '          CARTPOLE_MEMORY64=0|1 activa memcpy/memset escalares de 64 bits (defecto 0).' \
+ 	  '          CARTPOLE_SLSQP_UNROLL=0|1 controla desenrollamiento solo en SLSQP (defecto 1).' \
++	  '          CARTPOLE_PROFILE_REGIONS=rvv mide ciclos/instrucciones por ruta de H12 en Ara, con o sin RVV.' \
++	  '          CARTPOLE_ARA_PROFILE=min|detail compara sondas en Ara; ver scripts/patches/README_ARA_PRECISION.md.' \
+ 	  'make check-cartpole-rvv            Validar kernels y H12 en Spike RVV (VLEN=256).' \
+ 	  'make check-cartpole-memory64       Validar memoria en host y Spike RV64GC.' \
+ 	  'make clean                        Borrar el BUILD_DIR seleccionado.' \
+@@ -222,6 +242,7 @@ $(CONFIG): FORCE
+ 	      'OSQP_RELEASE_FLAGS=-O2 -DNDEBUG' \
+ 	      'CARTPOLE_PROFILE_GROUP=$(CARTPOLE_PROFILE_GROUP)' \
+ 	      'CARTPOLE_PROFILE_REGIONS=$(CARTPOLE_PROFILE_REGIONS)' \
++	      'CARTPOLE_ARA_PROFILE=$(CARTPOLE_ARA_PROFILE)' \
+ 	      'CARTPOLE_RVV=$(CARTPOLE_RVV)' \
+ 	      'CARTPOLE_COLBLOCK=$(CARTPOLE_COLBLOCK)' \
+ 	      'CARTPOLE_MEMORY64=$(CARTPOLE_MEMORY64)' \
+@@ -326,6 +347,7 @@ ifeq ($(PROFILE),verilator)
+ NLOPT_CFLAGS += -I$(CURDIR)/src/common -DRSHARC_CVA6_PROFILE_ENABLE=1
+ NLOPT_CFLAGS += -DRSHARC_CVA6_REGION_MODE=$(REGION_MODE)
+ NLOPT_CFLAGS += -DRSHARC_CVA6_PROFILE_GROUP=$(PROFILE_GROUP_ID)
++NLOPT_CFLAGS += -DRSHARC_ARA_PROFILE=$(ARA_PROFILE_ID)
+ endif
+ 
+ NLOPT_PLATFORM := -DCMAKE_SYSTEM_NAME=Linux
+@@ -457,6 +479,7 @@ CARTPOLE_DEFINES += -DRSHARC_BAREMETAL_DISABLE_CONSOLE -DRSHARC_CARTPOLE_CVA6_CH
+ CARTPOLE_DEFINES += -DRSHARC_CVA6_PROFILE_ENABLE=1
+ CARTPOLE_DEFINES += -DRSHARC_CVA6_REGION_MODE=$(REGION_MODE)
+ CARTPOLE_DEFINES += -DRSHARC_CVA6_PROFILE_GROUP=$(PROFILE_GROUP_ID)
++CARTPOLE_DEFINES += -DRSHARC_ARA_PROFILE=$(ARA_PROFILE_ID)
+ CARTPOLE_INCLUDES := $(filter-out -Iexternal/libmpc/include,$(CARTPOLE_INCLUDES)) -I"$(LIBMPC_DIR)/include"
+ endif
+ CARTPOLE_OBJECTS := $(addprefix $(CARTPOLE_DIR)/obj/,$(addsuffix .o,$(basename $(CARTPOLE_SOURCES))))
+diff --git a/src/cartpole/main.cpp b/src/cartpole/main.cpp
+index 04e8192..3ed18d4 100644
+--- a/src/cartpole/main.cpp
++++ b/src/cartpole/main.cpp
+@@ -18,8 +18,17 @@ uint64_t cp_calls[CP_REGION_COUNT] = {};
+ 
+ #ifdef RSHARC_CARTPOLE_CVA6_CHANNEL
+ extern "C" { alignas(64) volatile CartpoleMailbox rsharc_cartpole_mailbox{}; }
+-alignas(64) static volatile cva6_region_packet region_packet;
+ static_assert(sizeof(cva6_region_packet) == 536);
++static_assert(sizeof(cva6_rvv_region_packet) == 776);
++#if RSHARC_ARA_PROFILE
++static_assert(sizeof(cva6_ara_profile_packet) == 952);
++using CartpoleRegionPacket = cva6_ara_profile_packet;
++#elif RSHARC_CVA6_REGION_MODE == 3
++using CartpoleRegionPacket = cva6_rvv_region_packet;
++#else
++using CartpoleRegionPacket = cva6_region_packet;
++#endif
++alignas(64) static volatile CartpoleRegionPacket region_packet;
+ extern "C" std::size_t rsharc_heap_high_water();
+ extern "C" std::size_t rsharc_heap_capacity();
+ 
+@@ -65,17 +74,34 @@ static bool send(
+     const CartpoleStepOutput& output,
+     const cva6_profile_sample& profile)
+ {
+-  cva6_region_packet packet{};
++  CartpoleRegionPacket wire{};
++#if RSHARC_ARA_PROFILE
++  auto& packet = wire;
++  packet.schema = 5;
++  packet.mode = RSHARC_ARA_PROFILE;
++  packet.region_count = RSHARC_ARA_PROFILE == 2 ? 10 : 0;
++#elif RSHARC_CVA6_REGION_MODE == 3
++  auto& packet = wire.base;
++  packet.schema = 4;
++  for (unsigned r = 0; r < CP_RVV_REGION_COUNT; ++r) {
++    wire.regions[r] = cp_totals[CP_BASE_REGION_COUNT + r];
++    wire.calls[r] = cp_calls[CP_BASE_REGION_COUNT + r];
++  }
++#else
++  auto& packet = wire;
+   packet.schema = RSHARC_CVA6_REGION_MODE == 2 ? 1 :
+       (RSHARC_CVA6_REGION_MODE == 1 ? 2 : 3);
++#endif
+   packet.k = output.k;
+   packet.global = profile;
++#if RSHARC_ARA_PROFILE != 1
+   for (unsigned i = 0; i < 6; ++i)
+     packet.event_ids[i] = cva6_profile_event_ids[i];
+-  for (unsigned r = 0; r < CP_REGION_COUNT; ++r) {
++  for (unsigned r = 0; r < (RSHARC_ARA_PROFILE == 2 ? CP_REGION_COUNT : CP_BASE_REGION_COUNT); ++r) {
+     packet.regions[r] = cp_totals[r];
+     packet.calls[r] = cp_calls[r];
+   }
++#endif
+   const auto previous = exchange_begin();
+ 
+   const auto* src = reinterpret_cast<const unsigned char*>(&output);
+@@ -87,15 +113,15 @@ static bool send(
+   }
+ 
+   // La RAM del runner es write-through; publicar la copia con bypass activo.
+-  const auto* packet_src = reinterpret_cast<const unsigned char*>(&packet);
++  const auto* packet_src = reinterpret_cast<const unsigned char*>(&wire);
+   auto* packet_dst = reinterpret_cast<volatile unsigned char*>(&region_packet);
+-  for (std::size_t i = 0; i < sizeof(packet); ++i)
++  for (std::size_t i = 0; i < sizeof(wire); ++i)
+     packet_dst[i] = packet_src[i];
+   for (unsigned i = 0; i < 7; ++i)
+     rsharc_cartpole_mailbox.reserved[i] = 0;
+   rsharc_cartpole_mailbox.reserved[1] =
+       reinterpret_cast<std::uintptr_t>(&region_packet);
+-  rsharc_cartpole_mailbox.reserved[2] = sizeof(packet);
++  rsharc_cartpole_mailbox.reserved[2] = sizeof(wire);
+   rsharc_cartpole_mailbox.reserved[0] = CVA6_REGION_MAGIC;
+ 
+   asm volatile("fence rw,rw" ::: "memory");
+@@ -200,7 +226,7 @@ int main() {
+     const auto config = nlohmann::json::parse(rsharc_cartpole::config_json);
+     auto controller = std::make_unique<CartpoleServiceController>(config);
+     //se añade al controlador, cambios para contadores de eventods
+-#if CVA6_PROFILE_ACTIVE
++#if CVA6_PROFILE_ACTIVE && RSHARC_ARA_PROFILE != 1
+     if (!cva6_profile_init()) return 91;
+ #endif
+     //fin cambios
+@@ -221,12 +247,17 @@ int main() {
+       // controller->calculateControl(static_cast<int>(k), input.t, state, disturbance);
+       // const auto i1 = instret(), c1 = cycle();
+       //Inicio cambio contadores de eventos
+-#if CVA6_PROFILE_ACTIVE
++#if RSHARC_ARA_PROFILE == 1
++      const auto c0 = cp_ara_cycle();
++#elif CVA6_PROFILE_ACTIVE
+       for (unsigned r = 0; r < CP_REGION_COUNT; ++r) {
+         cp_totals[r] = {};
+         cp_totals[r].available = RSHARC_CVA6_REGION_MODE != 0;
+         cp_calls[r] = 0;
+       }
++#if RSHARC_ARA_PROFILE == 2
++      cp_ara_wait();
++#endif
+       const auto profile_begin = cva6_profile_read();
+ #else
+       const auto c0 = cycle(), i0 = instret();
+@@ -235,7 +266,15 @@ int main() {
+       controller->calculateControl(
+           static_cast<int>(k), input.t, state, disturbance);
+ 
+-#if CVA6_PROFILE_ACTIVE
++#if RSHARC_ARA_PROFILE == 1
++      const auto c1 = cp_ara_cycle();
++      cva6_profile_sample profile{};
++      profile.available = 1;
++      profile.cycles = c1 - c0;
++#elif CVA6_PROFILE_ACTIVE
++#if RSHARC_ARA_PROFILE == 2
++      cp_ara_wait();
++#endif
+       const auto profile_end = cva6_profile_read();
+       const auto profile = cva6_profile_delta(
+           profile_begin, profile_end);
+@@ -272,7 +311,9 @@ int main() {
+       // if (!send(output)) return 89;
+       if (!send(output, profile)) return 89;
+     }
++#if RSHARC_ARA_PROFILE != 1
+     cva6_profile_stop();
++#endif
+     return 0;
+   } catch (const std::exception&) {
+     return 90;
+diff --git a/src/cartpole/rvv/kernels.h b/src/cartpole/rvv/kernels.h
+index 9143a80..2e41373 100644
+--- a/src/cartpole/rvv/kernels.h
++++ b/src/cartpole/rvv/kernels.h
+@@ -2,8 +2,12 @@
+ #define RSHARC_CARTPOLE_RVV_KERNELS_H
+ #include <stddef.h>
+ #include <riscv_vector.h>
++#if defined(RSHARC_ARA_PROFILE) && RSHARC_ARA_PROFILE == 2
++#include "cva6_profile.h"
++#endif
+ 
+-/* Recovered unchanged AXPY, ordered DOT and COLBLOCK kernels, 2026-11-30.
++/* Recovered AXPY, ordered DOT and COLBLOCK kernels, 2026-11-30.
++ * Optional Ara precision probes leave the mathematical operations unchanged.
+  * Source: R-SHARC/baremetal/cartpole/rvv/kernels.h
+  * Source repository HEAD: 846b0798813468f29c9bd70e7eec4b1078e7fea2
+  * Source file SHA256:
+@@ -72,6 +76,9 @@ static void rsharc_rvv_h12_apply_cols_f64(int ncv, int pivot, int first,
+ {
+     for (int j = 1; j <= ncv;) {
+         size_t vl = __riscv_vsetvl_e64m1((size_t)(ncv - j + 1));
++#if defined(RSHARC_ARA_PROFILE) && RSHARC_ARA_PROFILE == 2
++        const cp_region_sample accum_begin = cp_rvv_region_read();
++#endif
+         int at = j + ice * (pivot - 1);
+         vfloat64m1_t cp = __riscv_vle64_v_f64m1(c + at, vl);
+         vfloat64m1_t sum = __riscv_vfmul_vf_f64m1(cp, up, vl);
+@@ -80,6 +87,12 @@ static void rsharc_rvv_h12_apply_cols_f64(int ncv, int pivot, int first,
+             vfloat64m1_t product = __riscv_vfmul_vf_f64m1(row, u[i * iue + 1], vl);
+             sum = __riscv_vfadd_vv_f64m1(sum, product, vl);
+         }
++#if defined(RSHARC_ARA_PROFILE) && RSHARC_ARA_PROFILE == 2
++        /* Compiler dependency: both vector values must precede the boundary.
++         * No calls/stores to totals while these vectors are live. */
++        __asm__ volatile("" : "+vr"(sum), "+vr"(cp) :: "memory");
++        const cp_region_sample update_begin = cp_rvv_region_read();
++#endif
+         /* Scalar H12 skips columns whose unscaled sum is zero. */
+         vbool64_t active = __riscv_vmfne_vf_f64m1_b64(sum, 0.0, vl);
+         sum = __riscv_vfmul_vf_f64m1(sum, b, vl);
+@@ -93,6 +106,11 @@ static void rsharc_rvv_h12_apply_cols_f64(int ncv, int pivot, int first,
+             row = __riscv_vfadd_vv_f64m1(row, product, vl);
+             __riscv_vse64_v_f64m1_m(active, at_row, row, vl);
+         }
++#if defined(RSHARC_ARA_PROFILE) && RSHARC_ARA_PROFILE == 2
++        const cp_region_sample update_end = cp_rvv_region_read();
++        cp_accumulate(CP_COLBLOCK_ACCUM, cp_region_delta(accum_begin, update_begin));
++        cp_accumulate(CP_COLBLOCK_UPDATE, cp_region_delta(update_begin, update_end));
++#endif
+         j += (int)vl;
+     }
+ }
+diff --git a/src/common/cva6_profile.h b/src/common/cva6_profile.h
+index e531d97..a2256ed 100644
+--- a/src/common/cva6_profile.h
++++ b/src/common/cva6_profile.h
+@@ -3,6 +3,35 @@
+ 
+ #include <stdint.h>
+ 
++/* Explicitly opt in only for the pinned CVA6 + Ara platform. */
++#ifndef RSHARC_ARA_PROFILE
++#define RSHARC_ARA_PROFILE 0
++#endif
++#if RSHARC_ARA_PROFILE < 0 || RSHARC_ARA_PROFILE > 2
++#error "RSHARC_ARA_PROFILE: 0 legacy, 1 minimal, 2 detailed"
++#endif
++
++#if RSHARC_ARA_PROFILE
++/* Ara 34bd3bc: vector CSR requests wait for ara_idle_i in ara_dispatcher.
++ * Read-only vlenb drains vector arithmetic; fence drains pending stores.
++ * This is a platform-specific measurement boundary, NOT an RVV ISA guarantee.
++ * Keep the same boundary in min/detail; its end cost remains in the interval.
++ */
++static inline __attribute__((always_inline)) void cp_ara_wait(void)
++{
++    uint64_t ignored;
++    __asm__ volatile("csrr %0, 0xc22\n\tfence rw,rw"
++                     : "=r"(ignored) :: "memory");
++}
++static inline __attribute__((always_inline)) uint64_t cp_ara_cycle(void)
++{
++    uint64_t value;
++    cp_ara_wait();
++    __asm__ volatile("csrr %0, 0xb00" : "=r"(value) :: "memory");
++    return value;
++}
++#endif
++
+ /*
+  * Activar expresamente al compilar para CVA6.
+  * Sin esta opción, las funciones devuelven "no disponible".
+@@ -207,14 +236,28 @@ static inline cva6_profile_sample cva6_profile_delta(
+ }
+ 
+ /* Acumulados por paso. Las lecturas de entrada son locales a cada llamada. */
+-/* 0: sin sondas internas; 1: solo mcycle; 2: ocho contadores (historico). */
++/* 0: off; 1: mcycle; 2: ocho contadores; 3: mcycle/minstret por ruta RVV. */
+ #ifndef RSHARC_CVA6_REGION_MODE
+ #define RSHARC_CVA6_REGION_MODE 2
+ #endif
+-#if RSHARC_CVA6_REGION_MODE < 0 || RSHARC_CVA6_REGION_MODE > 2
+-#error "RSHARC_CVA6_REGION_MODE debe ser 0, 1 o 2"
++#if RSHARC_CVA6_REGION_MODE < 0 || RSHARC_CVA6_REGION_MODE > 3
++#error "RSHARC_CVA6_REGION_MODE debe ser 0, 1, 2 o 3"
++#endif
++enum {
++    CP_LSQ, CP_H12, CP_DOT, CP_AXPY, CP_MODEL_JAC,
++    CP_DOT_RVV, CP_AXPY_RVV, CP_COLBLOCK, CP_COLBLOCK_ACCUM, CP_COLBLOCK_UPDATE
++};
++enum {
++    CP_BASE_REGION_COUNT = CP_DOT_RVV,
++    CP_RVV_REGION_COUNT = CP_COLBLOCK - CP_DOT_RVV + 1,
++#if RSHARC_ARA_PROFILE == 2
++    CP_REGION_COUNT = CP_COLBLOCK_UPDATE + 1
++#elif RSHARC_CVA6_REGION_MODE == 3
++    CP_REGION_COUNT = CP_BASE_REGION_COUNT + CP_RVV_REGION_COUNT
++#else
++    CP_REGION_COUNT = CP_BASE_REGION_COUNT
+ #endif
+-enum { CP_LSQ, CP_H12, CP_DOT, CP_AXPY, CP_MODEL_JAC, CP_REGION_COUNT };
++};
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -239,6 +282,40 @@ static inline cp_region_sample cp_region_delta(uint64_t begin, uint64_t end)
+ {
+     return end - begin;
+ }
++#elif RSHARC_CVA6_REGION_MODE == 3
++typedef struct {
++    uint64_t cycles;
++    uint64_t instret;
++} cp_region_sample;
++
++static inline cp_region_sample cp_region_read(void)
++{
++    cp_region_sample sample = {0, 0};
++#if CVA6_PROFILE_ACTIVE
++    __asm__ volatile("csrr %0, 0xB00\n\tcsrr %1, 0xB02"
++        : "=r"(sample.cycles), "=r"(sample.instret) :: "memory");
++#endif
++    return sample;
++}
++
++static inline cp_region_sample cp_rvv_region_read(void)
++{
++    /* Ara's memory barrier drains outstanding vector memory operations. */
++#if CVA6_PROFILE_ACTIVE
++#if RSHARC_ARA_PROFILE == 2
++    cp_ara_wait();
++#else
++    __asm__ volatile("fence" ::: "memory");
++#endif
++#endif
++    return cp_region_read();
++}
++
++static inline cp_region_sample cp_region_delta(cp_region_sample begin, cp_region_sample end)
++{
++    cp_region_sample delta = {end.cycles - begin.cycles, end.instret - begin.instret};
++    return delta;
++}
+ #else
+ typedef cva6_profile_sample cp_region_sample;
+ #define cp_region_read cva6_profile_read
+@@ -250,6 +327,9 @@ static inline void cp_accumulate(unsigned region, cp_region_sample delta)
+ #if CVA6_PROFILE_ACTIVE
+ #if RSHARC_CVA6_REGION_MODE == 1
+     cp_totals[region].cycles += delta;
++#elif RSHARC_CVA6_REGION_MODE == 3
++    cp_totals[region].cycles += delta.cycles;
++    cp_totals[region].instret += delta.instret;
+ #else
+     if (!delta.available) return;
+     cp_totals[region].available = 1;
+@@ -268,14 +348,31 @@ static inline void cp_accumulate(unsigned region, cp_region_sample delta)
+ /* Descriptor en reserved: marca, direccion fisica, tamano; sin cambiar mailbox. */
+ #define CVA6_REGION_MAGIC UINT64_C(0x5253485245473031)
+ typedef struct {
+-    uint64_t schema; /* 1: full, 2: cycles, 3: off; mismo tamano de paquete. */
++    uint64_t schema; /* 1: full, 2: cycles, 3: off, 4: extension RVV. */
+     uint64_t k;
+     uint64_t event_ids[6];
+     cva6_profile_sample global;
+-    cva6_profile_sample regions[CP_REGION_COUNT];
+-    uint64_t calls[CP_REGION_COUNT];
++    cva6_profile_sample regions[CP_BASE_REGION_COUNT];
++    uint64_t calls[CP_BASE_REGION_COUNT];
+ } cva6_region_packet;
+ 
++typedef struct {
++    cva6_region_packet base; /* En schema 4, DOT y AXPY en base son escalares. */
++    cva6_profile_sample regions[CP_RVV_REGION_COUNT]; /* DOT, AXPY, COLBLOCK. */
++    uint64_t calls[CP_RVV_REGION_COUNT];
++} cva6_rvv_region_packet;
++
++/* Schema 5: identical fixed wire size in min/detail, independent of host macros.
++ * Minimal: only global.cycles is available; instret/events/regions are NOT measured.
++ */
++typedef struct {
++    uint64_t schema, mode, k, region_count;
++    cva6_profile_sample global;
++    uint64_t event_ids[6];
++    cva6_profile_sample regions[10];
++    uint64_t calls[10];
++} cva6_ara_profile_packet;
++
+ /*
+  * Detener los seis HPM al finalizar el estudio.
+  * mcycle y minstret continuan contando.
+@@ -324,11 +421,11 @@ static inline void cva6_profile_publish(
+ 
+ static inline void cva6_region_log(FILE *stream, const cva6_region_packet *packet)
+ {
+-    static const char *names[CP_REGION_COUNT] = {
++    static const char *names[CP_BASE_REGION_COUNT] = {
+         "lsq", "h12", "h12_dot", "h12_axpy", "model_jac"
+     };
+     if (packet->schema == 3) return;
+-    for (unsigned r = 0; r < CP_REGION_COUNT; ++r) {
++    for (unsigned r = 0; r < CP_BASE_REGION_COUNT; ++r) {
+         const cva6_profile_sample *sample = &packet->regions[r];
+         if (packet->schema == 2) {
+             fprintf(stream,
+diff --git a/scripts/run_closed_loop.py b/scripts/run_closed_loop.py
+index a7306ec..a8fe871 100644
+--- a/scripts/run_closed_loop.py
++++ b/scripts/run_closed_loop.py
+@@ -5,6 +5,7 @@ Capture ABI and historical tolerances come from R-SHARC/scripts/decode_acc_captu
+ The CVA6 invocation comes from scripts/hector/run_acc_cva6_closed_loop.sh.
+ """
+ import argparse
++from fractions import Fraction
+ import hashlib
+ import json
+ import math
+@@ -281,6 +282,36 @@ def comparison_cartpole(observed, reference):
+             "excluded": ["cycles", "instret", "heap_peak", "heap_capacity"]}
+ 
+ 
++def advance_with_delay(dynamics, state, applied, command, sample, period, cycles, clock_hz):
++    """Keep the previous force until the result arrives, then sample when idle."""
++    require(cycles > 0 and clock_hz > 0, "Missing controller latency")
++    delay = Fraction(cycles, clock_hz)
++    intervals = math.ceil(delay / period)
++    arrival = sample * period + delay
++    states = []
++    x_at_apply = None
++
++    def evolve(start, end, x, force, disturbance):
++        reached, result = dynamics.evolve_state(float(start), x, force, disturbance, float(end))
++        require(abs(reached - float(end)) <= 1e-12 and
++                all(math.isfinite(value) for value in result[:, 0]), "Plant integration failed")
++        return result
++
++    for idx in range(sample, sample + intervals):
++        start, end = idx * period, (idx + 1) * period
++        disturbance = dynamics.get_exogenous_input(float(start))
++        switch = min(arrival, end)
++        state = evolve(start, switch, state, applied, disturbance)
++        if switch == arrival:
++            x_at_apply = state[:, 0].tolist()
++            if arrival < end:
++                state = evolve(arrival, end, state, command, disturbance)
++        states.append({"sample": idx + 1, "t": float(end), "x": state[:, 0].tolist()})
++    return state, dict(sample_start=sample, sample_end=sample + intervals,
++                       missed_samples=intervals - 1, delay_s=float(delay),
++                       t_apply=float(arrival), x_at_apply=x_at_apply, samples=states)
++
++
+ def run_cartpole_plant(args):
+     import numpy as np
+     sys.path.insert(0, str(ROOT / "src"))
+@@ -291,12 +322,16 @@ def run_cartpole_plant(args):
+     dynamics = CartPoleDynamics(config)
+     dt = float(config["system_parameters"]["sample_time"])
+     require(dt > 0 and math.isfinite(dt), "Invalid sample period")
++    clock_hz = args.clock_hz
++    require(clock_hz is None or clock_hz > 0, "Invalid target clock frequency")
++    period = Fraction(str(dt))
++    sample = 0
+     x = np.array(config["x0"], dtype=float).reshape(4, 1)
+     applied = np.array(config["u0"], dtype=float).reshape(1, 1)
+     previous = applied.copy()
+     rows = []
+     for k in range(args.steps):
+-        t = k * dt
++        t = float(sample * period) if clock_hz is not None else k * dt
+         w = dynamics.get_exogenous_input(t)
+         request = struct.pack("<Q7d", k, t, *x[:, 0], *w[:, 0], *previous[:, 0])
+         sys.stdout.buffer.write(request)
+@@ -311,16 +346,27 @@ def run_cartpole_plant(args):
+         require(index == k and feasible in (0, 1) and cost_available in (0, 1), "Invalid controller reply")
+         require(math.isfinite(force) and (not cost_available or math.isfinite(cost)), "Non-finite MPC result")
+         u = np.array([[force]])
+-        # Same sample-time calendar as ACC: use the previous control for this
+-        # interval and apply the newly computed command at the next sample.
+-        tf, xf = dynamics.evolve_state(t, x, applied, w, t + dt)
+-        require(abs(tf - (t + dt)) <= 1e-12 and np.isfinite(xf).all(), "Plant integration failed")
+-        rows.append({"k": k, "t_start": t, "t_end": tf, "x_start": x[:, 0].tolist(),
++        timing = {}
++        if clock_hz is not None:
++            xf, timing = advance_with_delay(dynamics, x, applied, u, sample, period, cycles, clock_hz)
++            sample = timing["sample_end"]
++            tf = float(sample * period)
++            print(f'CARTPOLE_DELAY k={k} cycles={cycles} delay_s={timing["delay_s"]:.9f} '
++                  f't_apply={timing["t_apply"]:.9f} missed_samples={timing["missed_samples"]}',
++                  file=sys.stderr, flush=True)
++        else:
++            tf, xf = dynamics.evolve_state(t, x, applied, w, t + dt)
++            require(abs(tf - (t + dt)) <= 1e-12 and np.isfinite(xf).all(), "Plant integration failed")
++        row = {"k": k, "t_start": t, "t_end": tf, "x_start": x[:, 0].tolist(),
+                      "x_end": xf[:, 0].tolist(), "u_controller": [force],
+                      "u_applied_start": applied[:, 0].tolist(), "w_start": w[:, 0].tolist(),
+                      "solver_status": status, "is_feasible": bool(feasible),
+                      "cost_available": bool(cost_available), "cost": cost if cost_available else None,
+-                     "cycles": cycles, "instret": instret, "heap_peak": peak, "heap_capacity": heap})
++                     "cycles": cycles, "instret": instret, "heap_peak": peak, "heap_capacity": heap, **timing}
++        rows.append(row)
++        if clock_hz is not None:
++            with (args.out / "progress.jsonl").open("a") as progress:
++                progress.write(json.dumps(row, allow_nan=False) + "\n")
+         print(f"CARTPOLE_PLANT_STEP k={k} t={tf:.17g} x={xf[:, 0].tolist()} u={force:.17g} status={status}",
+               file=sys.stderr, flush=True)
+         x, applied, previous = xf, u.copy(), u.copy()
+@@ -471,6 +517,9 @@ def run(args):
+     # Refuse incompatible execution before touching any existing results or starting the plant.
+     require(not rvv or args.mode != "verilator",
+             "The current CVA6 runner is scalar and cannot execute a CartPole RVV ELF")
++    require(not cartpole or args.mode != "verilator" or
++            "CARTPOLE_PROFILE_REGIONS=rvv" not in build_config.splitlines(),
++            "The RVV region packet requires scripts/run_cartpole_ara_rvv.py")
+     require(not rvv or args.mode != "x86", "A CartPole RVV ELF cannot run in x86 mode")
+     plant = ROOT / "src/dynamics" / (args.controller + ".py")
+     dependencies = python_environment()
+@@ -611,12 +660,14 @@ def main():
+     plant = sub.add_parser("plant")
+     plant.add_argument("--steps", type=int, required=True)
+     plant.add_argument("--out", type=Path, required=True)
++    plant.add_argument("--clock-hz", type=int, help="CartPole clock for simulated computation delays")
+     for command in (execute, compare, plant):
+         command.add_argument("--controller", choices=("acc", "cartpole"), default="acc")
+     args = parser.parse_args()
+     if args.action == "run":
+         run(args)
+     elif args.action == "plant":
++        require(args.clock_hz is None or args.controller == "cartpole", "--clock-hz requires CartPole")
+         if args.controller == "cartpole": run_cartpole_plant(args)
+         else: run_plant(args)
+     elif args.action == "prepare-runner":
+diff --git a/scripts/patches/nlopt-rvv-dot-axpy.patch b/scripts/patches/nlopt-rvv-dot-axpy.patch
+index 9110fd5..084391b 100644
+--- a/scripts/patches/nlopt-rvv-dot-axpy.patch
++++ b/scripts/patches/nlopt-rvv-dot-axpy.patch
+@@ -6,15 +6,16 @@
+ # RSHARC_CARTPOLE_SLSQP_UNROLL=OFF anade -fno-unroll-loops; el resto conserva sus flags.
+ # DOT/AXPY: n >= 16. COLBLOCK: seleccion historica mode=2, icv=1, iue=80,
+ # ice=85/170, ncv>=16 y m-l1+1>=16. Conserva alternativa y sondas existentes.
+-# CP_H12 incluye COLBLOCK; CP_DOT/CP_AXPY solo miden la ruta alternativa.
++# CP_H12 incluye COLBLOCK. El modo rvv distingue ambas rutas de DOT/AXPY
++# y mide COLBLOCK por separado, con fence en los limites vectoriales.
+ # SHA256 slsqp.c entrada: 5271d70c750302a15b8c4fd872cc52442b04e82a445b53ca08f9ac7797de33a6
+-# SHA256 slsqp.c resultante: 98744cf9598d5d1cebf7a166752d3c3d7cb72c462cf7afddfc8b8334c2d71bea
++# SHA256 slsqp.c resultante: 064b4550918b43d103edf60a1e708e116377b46d29c8c91dbe52055c602a060e
+ # SHA256 CMakeLists.txt entrada: fe927a224e80fb179f94a7e5e150ce359eef20160ae400de288afd71ae3f4a4c
+ # SHA256 CMakeLists.txt resultante: 1123e52dc88aaecb1070e3ccf4370b85e3d117725030d00bbc2fc2b8a41f105e
+ 
+ --- a/src/algs/slsqp/slsqp.c
+ +++ b/src/algs/slsqp/slsqp.c
+-@@ -10,6 +10,9 @@
++@@ -10,8 +10,16 @@
+  #include <string.h>
+  
+  #include "slsqp.h"
+@@ -23,8 +24,15 @@
+ +#endif
+  #if defined(RSHARC_CVA6_PROFILE_ENABLE) && RSHARC_CVA6_PROFILE_ENABLE
+  #include "cva6_profile.h"
+++#endif
+++#if defined(CVA6_PROFILE_ACTIVE) && CVA6_PROFILE_ACTIVE && RSHARC_CVA6_REGION_MODE == 3
+++#define CP_SPLIT_H12_ROUTES 1
+++#else
+++#define CP_SPLIT_H12_ROUTES 0
+  #endif
+-@@ -270,6 +273,16 @@
++ 
++ /*      ALGORITHM 733, COLLECTED ALGORITHMS FROM ACM. */
++@@ -270,6 +278,22 @@
+      b = one / b;
+      i2 = 1 - *icv + *ice * (*lpivot - 1);
+      incr = *ice * (*l1 - *lpivot);
+@@ -33,42 +41,99 @@
+ +    if (*mode == 2 && *icv == 1 && *iue == 80 &&
+ +        (*ice == 85 || *ice == 170) && *ncv >= 16 &&
+ +        (*m - *l1 + 1) >= 16) {
+++#if CP_SPLIT_H12_ROUTES
+++        const cp_region_sample colblock_begin = cp_rvv_region_read();
+++#endif
+ +        rsharc_rvv_h12_apply_cols_f64(*ncv, *lpivot, *l1, *m,
+ +            *ice, *iue, *up, b, u, c__);
+++#if CP_SPLIT_H12_ROUTES
+++        cp_accumulate(CP_COLBLOCK, cp_region_delta(colblock_begin, cp_rvv_region_read()));
+++#endif
+ +        goto L80;
+ +    }
+ +#endif
+      i__1 = *ncv;
+      for (j = 1; j <= i__1; ++j) {
+  	i2 += *icv;
+-@@ -280,6 +293,13 @@
+- #if defined(RSHARC_CVA6_PROFILE_ENABLE) && RSHARC_CVA6_PROFILE_ENABLE && RSHARC_CVA6_REGION_MODE != 0
++@@ -277,15 +301,37 @@
++ 	i4 = i3;
++ 	sm = c__[i2] * *up;
++ 	i__2 = *m;
++-#if defined(RSHARC_CVA6_PROFILE_ENABLE) && RSHARC_CVA6_PROFILE_ENABLE && RSHARC_CVA6_REGION_MODE != 0
+++#if defined(RSHARC_CVA6_PROFILE_ENABLE) && RSHARC_CVA6_PROFILE_ENABLE && RSHARC_CVA6_REGION_MODE != 0 && !CP_SPLIT_H12_ROUTES
+          cp_region_sample dot_begin = cp_region_read();
+- #endif
+++#endif
+ +#if defined(RSHARC_CARTPOLE_RVV) && RSHARC_CARTPOLE_RVV
+ +        if (i__2 - *l1 + 1 >= 16) {
+++#if CP_SPLIT_H12_ROUTES
+++            const cp_region_sample rvv_begin = cp_rvv_region_read();
+++#endif
+ +            sm = rsharc_rvv_dot_strided_f64(
+ +                i__2 - *l1 + 1, &c__[i3], *ice,
+ +                &u[*l1 * u_dim1 + 1], u_dim1, sm);
+++#if CP_SPLIT_H12_ROUTES
+++            __asm__ volatile("" :: "f"(sm) : "memory");
+++            cp_accumulate(CP_DOT_RVV, cp_region_delta(rvv_begin, cp_rvv_region_read()));
+++#endif
+ +        } else
+ +#endif
+++        {
+++#if CP_SPLIT_H12_ROUTES
+++        const cp_region_sample dot_begin = cp_region_read();
++ #endif
+  	for (i__ = *l1; i__ <= i__2; ++i__) {
+  	    sm += c__[i3] * u[i__ * u_dim1 + 1];
+  /* L50: */
+-@@ -296,6 +316,13 @@
++ 	    i3 += *ice;
++ 	}
++-#if defined(RSHARC_CVA6_PROFILE_ENABLE) && RSHARC_CVA6_PROFILE_ENABLE && RSHARC_CVA6_REGION_MODE != 0
+++#if CP_SPLIT_H12_ROUTES
+++        cp_accumulate(CP_DOT, cp_region_delta(dot_begin, cp_region_read()));
+++#endif
+++        }
+++#if defined(RSHARC_CVA6_PROFILE_ENABLE) && RSHARC_CVA6_PROFILE_ENABLE && RSHARC_CVA6_REGION_MODE != 0 && !CP_SPLIT_H12_ROUTES
++         cp_accumulate(CP_DOT, cp_region_delta(dot_begin, cp_region_read()));
++ #endif
++ 	if (sm == 0.0) {
++@@ -294,15 +340,36 @@
++ 	sm *= b;
++ 	c__[i2] += sm * *up;
+  	i__2 = *m;
+- #if defined(RSHARC_CVA6_PROFILE_ENABLE) && RSHARC_CVA6_PROFILE_ENABLE && RSHARC_CVA6_REGION_MODE != 0
++-#if defined(RSHARC_CVA6_PROFILE_ENABLE) && RSHARC_CVA6_PROFILE_ENABLE && RSHARC_CVA6_REGION_MODE != 0
+++#if defined(RSHARC_CVA6_PROFILE_ENABLE) && RSHARC_CVA6_PROFILE_ENABLE && RSHARC_CVA6_REGION_MODE != 0 && !CP_SPLIT_H12_ROUTES
+          cp_region_sample axpy_begin = cp_region_read();
+ +#endif
+ +#if defined(RSHARC_CARTPOLE_RVV) && RSHARC_CARTPOLE_RVV
+ +        if (i__2 - *l1 + 1 >= 16) {
+++#if CP_SPLIT_H12_ROUTES
+++            const cp_region_sample rvv_begin = cp_rvv_region_read();
+++#endif
+ +            rsharc_rvv_axpy_strided_f64(
+ +                i__2 - *l1 + 1, sm, &u[*l1 * u_dim1 + 1], u_dim1,
+ +                &c__[i4], *ice);
+++#if CP_SPLIT_H12_ROUTES
+++            cp_accumulate(CP_AXPY_RVV, cp_region_delta(rvv_begin, cp_rvv_region_read()));
+++#endif
+ +        } else
+++#endif
+++        {
+++#if CP_SPLIT_H12_ROUTES
+++        const cp_region_sample axpy_begin = cp_region_read();
+  #endif
+  	for (i__ = *l1; i__ <= i__2; ++i__) {
+  	    c__[i4] += sm * u[i__ * u_dim1 + 1];
++ /* L60: */
++ 	    i4 += *ice;
++ 	}
++-#if defined(RSHARC_CVA6_PROFILE_ENABLE) && RSHARC_CVA6_PROFILE_ENABLE && RSHARC_CVA6_REGION_MODE != 0
+++#if CP_SPLIT_H12_ROUTES
+++        cp_accumulate(CP_AXPY, cp_region_delta(axpy_begin, cp_region_read()));
+++#endif
+++        }
+++#if defined(RSHARC_CVA6_PROFILE_ENABLE) && RSHARC_CVA6_PROFILE_ENABLE && RSHARC_CVA6_REGION_MODE != 0 && !CP_SPLIT_H12_ROUTES
++         cp_accumulate(CP_AXPY, cp_region_delta(axpy_begin, cp_region_read()));
++ #endif
++ L70:
+ --- a/CMakeLists.txt
+ +++ b/CMakeLists.txt
+ @@ -222,6 +222,41 @@
+diff --git a/scripts/build_cartpole_ara_runner.sh b/scripts/build_cartpole_ara_runner.sh
+new file mode 100644
+index 0000000..7a7fa69
+--- /dev/null
++++ b/scripts/build_cartpole_ara_runner.sh
+@@ -0,0 +1,43 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
++ara="$(cd -- "${ARA_ROOT:-$root/../ara-34bd3bc}" && pwd -P)"
++port="$root/src/ara"
++model="$ara/hardware/build/verilator"
++output="$ara/hardware/build/verilator-cartpole-precision"
++makefile=Vara_tb_verilator.mk
++
++export PATH="$ara/install/host-bin:$ara/install/llvm20/usr/lib/llvm-20/bin:$PATH"
++export LD_LIBRARY_PATH="$ara/install/llvm20/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
++
++# The vector CSR boundary depends on this Ara implementation, not just RVV 1.0.
++test "$(git -C "$ara" rev-parse HEAD)" = 34bd3bc152421b4601a7bf3d6e8e91ffb545c99e
++git -C "$ara" diff --quiet HEAD -- hardware/src Bender.lock
++
++if [[ ! -d "$output" ]]; then
++  cp -a --reflink=auto -- "$model" "$output"
++fi
++python3 - "$root" "$port" "$model/$makefile" "$output/$makefile" <<'PY'
++from pathlib import Path
++import re
++import sys
++
++root, port, source, output = map(Path, sys.argv[1:])
++text = source.read_text()
++deps = [port / "ara_cartpole_tb.cpp", port / "ara_bridge.hpp",
++        root / "src/cartpole/cartpole_channel.hpp", root / "src/common/cva6_profile.h",
++        output]
++text, count = re.subn(r"^ara_tb\.o: .+$", "ara_tb.o: " + " ".join(map(str, deps)), text, flags=re.M)
++if count != 1 or text.count("VM_USER_CFLAGS = ") != 1:
++    raise SystemExit("Unexpected Verilator makefile")
++flags = f"-std=c++20 -DRSHARC_CVA6_PROFILE_GROUP=1 -I{root}/src/cartpole -I{root}/src/common"
++text = text.replace("VM_USER_CFLAGS = ", f"VM_USER_CFLAGS = {flags} ")
++if not output.exists() or output.read_text() != text:
++    output.write_text(text)
++PY
++make -j4 -C "$output" -f "$makefile" Vara_tb_verilator OBJCACHE=
++sha256sum "$output/Vara_tb_verilator" "$port/ara_cartpole_tb.cpp" "$port/ara_bridge.hpp" \
++  "$root/src/common/cva6_profile.h" "$root/src/cartpole/cartpole_channel.hpp" > "$output/cartpole-rvv.sha256"
++git -C "$ara" rev-parse HEAD > "$output/ara-commit.txt"
++printf 'Runner Ara RVV: %s\n' "$output/Vara_tb_verilator"
+diff --git a/scripts/build_cartpole_ara_rvv.sh b/scripts/build_cartpole_ara_rvv.sh
+new file mode 100755
+index 0000000..a0c9b5d
+--- /dev/null
++++ b/scripts/build_cartpole_ara_rvv.sh
+@@ -0,0 +1,162 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
++ARA_ROOT="${ARA_ROOT:-$ROOT/../ara-34bd3bc}"
++ARA_PORT="${ARA_CARTPOLE_PORT:-$ROOT/src/ara}"
++PRECISION="${CARTPOLE_ARA_PROFILE:-none}"
++case "$PRECISION" in
++  none) regions=rvv; schema=4; profile_suffix=profiled ;;
++  min) regions=off; schema=5; profile_suffix=precision-min ;;
++  detail) regions=rvv; schema=5; profile_suffix=precision-detail ;;
++  *) echo "CARTPOLE_ARA_PROFILE debe ser none, min o detail" >&2; exit 1 ;;
++esac
++RISCV_PREFIX="${RISCV_PREFIX:-/home/jminiesta/Repositorios/R-SHARC-embedded-acc/compiles/toolchains/riscv64-unknown-elf-medany/bin/riscv64-unknown-elf}"
++STEPS="${CARTPOLE_STEPS:-2}"
++case "${1:-rvv}" in
++  rvv|unroll) kind="${1:-rvv}"; default_memory64=1 ;;
++  baseline) kind=baseline; default_memory64=0 ;;
++  *) echo "Uso: $0 [rvv|unroll|baseline]" >&2; exit 1 ;;
++esac
++MEMORY64="${CARTPOLE_MEMORY64:-$default_memory64}"
++case "$MEMORY64" in
++  0) MEMORY_SUFFIX=-no-memory64 ;;
++  1) MEMORY_SUFFIX= ;;
++  *) echo "CARTPOLE_MEMORY64 debe ser 0 o 1" >&2; exit 1 ;;
++esac
++RAM_BASE=0x80000000
++RAM_SIZE=0x01000000
++PRELOAD_SIZE=0x00200000
++
++for tool in "${RISCV_PREFIX}-gcc" "${RISCV_PREFIX}-g++" "${RISCV_PREFIX}-readelf" "${RISCV_PREFIX}-objdump" "${RISCV_PREFIX}-nm"; do
++  [[ -x "$tool" ]] || { echo "No encuentro la herramienta: $tool" >&2; exit 1; }
++done
++for source in "$ARA_PORT/start.S" "$ARA_PORT/platform.cpp"; do
++  [[ -f "$source" ]] || { echo "No encuentro el soporte Ara: $source" >&2; exit 1; }
++done
++
++build_variant() {
++  local name="$1" unroll="$2" rvv="$3"
++  local build="$ROOT/build/ara-cartpole-$name-$profile_suffix$MEMORY_SUFFIX"
++  local objects="$build/cartpole/$STEPS/obj"
++  local out="$build/ara/$STEPS"
++  local nlopt="$build/nlopt/libnlopt.a"
++  local common_flags=(-std=c++20 -O2 -DNDEBUG -mabi=lp64d -mcmodel=medany
++    -fno-fast-math -ffp-contract=off -ffunction-sections -fdata-sections)
++  local isa=rv64gc vector_start=()
++  if [[ "$rvv" == 1 ]]; then
++    isa=rv64gcv
++    vector_start=(-DRSHARC_ARA_ENABLE_VECTOR=1)
++  fi
++  local memory_objects=()
++  if [[ "$MEMORY64" == 1 ]]; then
++    memory_objects+=("$objects/src/baremetal/memory64.o")
++  fi
++
++  echo "== Preparando $name (SLSQP_UNROLL=$unroll, MEMORY64=$MEMORY64, STEPS=$STEPS) =="
++  make -C "$ROOT" PROFILE=verilator \
++    BUILD_DIR="$build" \
++    RISCV_PREFIX="$RISCV_PREFIX" CARTPOLE_STEPS="$STEPS" \
++    CARTPOLE_PROFILE_GROUP=A CARTPOLE_PROFILE_REGIONS="$regions" CARTPOLE_ARA_PROFILE="$PRECISION" \
++    CARTPOLE_RVV="$rvv" CARTPOLE_COLBLOCK="$rvv" CARTPOLE_MEMORY64="$MEMORY64" \
++    CARTPOLE_SLSQP_UNROLL="$unroll" cartpole
++
++  mkdir -p "$out/obj"
++  "${RISCV_PREFIX}-g++" "${common_flags[@]}" -march="$isa" \
++    "${vector_start[@]}" -MMD -MP -c "$ARA_PORT/start.S" \
++    -o "$out/obj/ara_start.o"
++  "${RISCV_PREFIX}-g++" "${common_flags[@]}" -march=rv64gc -DRSHARC_ENABLE_UNWIND=1 \
++    -MMD -MP -c "$ARA_PORT/platform.cpp" -o "$out/obj/ara_platform.o"
++
++  "${RISCV_PREFIX}-g++" -march="$isa" -mabi=lp64d -mcmodel=medany \
++    -nostdlib -static -Wl,--gc-sections \
++    -Wl,--defsym,RSHARC_RAM_ORIGIN="$RAM_BASE" \
++    -Wl,--defsym,RSHARC_RAM_LENGTH="$RAM_SIZE" \
++    -Wl,--defsym,RSHARC_STACK_SIZE=0x40000 \
++    -Wl,-T,"$ROOT/src/baremetal/linker.ld" -Wl,-Map,"$out/cartpole.map" \
++    "$out/obj/ara_start.o" \
++    "$objects/src/common/controller.o" \
++    "$objects/src/cartpole/NLMPCController.o" \
++    "$objects/src/cartpole/main.o" \
++    "$objects/src/baremetal/heap.o" \
++    "${memory_objects[@]}" \
++    "$out/obj/ara_platform.o" \
++    -o "$out/cartpole.elf" \
++    -Wl,--start-group "$nlopt" -lstdc++ -lsupc++ -lm -lc -lgcc -Wl,--end-group
++
++  local readelf="${RISCV_PREFIX}-readelf" objdump="${RISCV_PREFIX}-objdump" nm="${RISCV_PREFIX}-nm"
++  "$readelf" -hA "$out/cartpole.elf" > "$out/elf-header-attributes.txt"
++  "$readelf" -lW "$out/cartpole.elf" > "$out/elf-program-headers.txt"
++  "$objdump" -d "$out/cartpole.elf" > "$out/cartpole.disassembly.txt"
++  "$nm" -u "$out/cartpole.elf" > "$out/undefined-symbols.txt"
++  "$nm" -S "$out/cartpole.elf" > "$out/symbols.txt"
++
++  grep -q 'rv64' "$out/elf-header-attributes.txt"
++  if [[ "$rvv" == 1 ]]; then
++    grep -Eq '\bvsetvli\b|\bvsetivli\b' "$out/cartpole.disassembly.txt"
++    grep -Eq '\bvlse64\.v\b|\bvle64\.v\b' "$out/cartpole.disassembly.txt"
++    grep -Eq '\bvfredosum\.vs\b' "$out/cartpole.disassembly.txt"
++  elif grep -Eq 'Tag_RISCV_arch:.*_(v[0-9]|zve|zvl)' "$out/elf-header-attributes.txt" ||
++       grep -Eq '\bvset(i)?vli\b|\bvsetvl\b' "$out/cartpole.disassembly.txt"; then
++    echo "La baseline contiene RVV" >&2
++    exit 1
++  fi
++  grep -q 'rsharc_cartpole_mailbox' "$out/symbols.txt"
++  grep -Eq ' _start$' "$out/symbols.txt"
++  grep -Eq ' rsharc_exit$' "$out/symbols.txt"
++  grep -Eq ' rsharc_run_constructors$' "$out/symbols.txt"
++  grep -q 'memcpy' "$out/symbols.txt"
++  grep -q 'memset' "$out/symbols.txt"
++  if grep -Fq '/memory64.o' "$out/cartpole.map"; then
++    [[ "$MEMORY64" == 1 ]] || { echo "El ELF enlazó memory64.o con MEMORY64=0" >&2; exit 1; }
++  elif [[ "$MEMORY64" == 1 ]]; then
++    echo "El ELF no enlazó memory64.o con MEMORY64=1" >&2
++    exit 1
++  fi
++  [[ ! -s "$out/undefined-symbols.txt" ]] || {
++    echo "Hay símbolos sin resolver en $out/cartpole.elf" >&2
++    cat "$out/undefined-symbols.txt" >&2
++    exit 1
++  }
++  python3 - "$out/elf-program-headers.txt" "$RAM_BASE" "$PRELOAD_SIZE" <<'PY'
++import re, sys
++text = open(sys.argv[1], encoding="utf-8").read()
++base, limit = int(sys.argv[2], 0), int(sys.argv[3], 0)
++loads = []
++for line in text.splitlines():
++    m = re.match(r"\s*LOAD\s+0x[0-9a-fA-F]+\s+0x([0-9a-fA-F]+)\s+0x([0-9a-fA-F]+)\s+0x([0-9a-fA-F]+)\s+0x([0-9a-fA-F]+)", line)
++    if m:
++        vaddr, paddr, filesz, memsz = (int(x, 16) for x in m.groups())
++        loads.append((paddr, memsz))
++if not loads:
++    raise SystemExit("No se encontraron segmentos PT_LOAD")
++for paddr, memsz in loads:
++    if paddr < base or paddr + memsz > base + limit:
++        raise SystemExit(f"PT_LOAD fuera de la ventana de precarga ({limit:#x} bytes): {paddr:#x}+{memsz:#x}")
++print(f"PT_LOAD: {len(loads)} segmentos dentro de la ventana de precarga de {limit:#x} bytes")
++PY
++
++  {
++    printf 'variant=%s\nSLSQP_UNROLL=%s\nsteps=%s\n' "$name" "$unroll" "$STEPS"
++    printf 'CARTPOLE_RVV=%s\nCARTPOLE_COLBLOCK=%s\nCARTPOLE_MEMORY64=%s\n' "$rvv" "$rvv" "$MEMORY64"
++    printf 'profile_group=A\nprofile_regions=%s\nregion_schema=%s\nara_profile=%s\n' "$regions" "$schema" "$PRECISION"
++    printf 'boundary=%s\n' "$(if [[ "$PRECISION" == none ]]; then echo legacy-fence; else echo ara-34bd3bc-vlenb-fence; fi)"
++    printf 'Ara_start=%s\nAra_platform=%s\n' "$ARA_PORT/start.S" "$ARA_PORT/platform.cpp"
++    printf 'RAM_base=%s\nRAM_size=%s\npreload_window=%s\n' "$RAM_BASE" "$RAM_SIZE" "$PRELOAD_SIZE"
++    printf 'repo_commit=%s\nAra_commit=%s\n' "$(git -C "$ROOT" rev-parse HEAD)" "$(git -C "$ARA_ROOT" rev-parse HEAD 2>/dev/null || echo unavailable-local-build)"
++    sha256sum "$ROOT/Makefile" "$ROOT/scripts/patches/nlopt-rvv-dot-axpy.patch" \
++      "$ROOT/src/common/cva6_profile.h" "$ROOT/src/cartpole/main.cpp" \
++      "$ROOT/src/cartpole/rvv/kernels.h" "$ARA_PORT/start.S" "$ARA_PORT/platform.cpp" \
++      "$build/nlopt/compile_commands.json" "$build/cartpole/$STEPS/build-config.txt" "$out/cartpole.elf"
++  } > "$out/build-manifest.txt"
++  echo "ELF Ara listo: $out/cartpole.elf"
++}
++
++if [[ "$kind" == baseline ]]; then
++  build_variant baseline 0 0
++elif [[ "$kind" == unroll ]]; then
++  build_variant rvv-unroll 1 1
++else
++  build_variant rvv-no-unroll 0 1
++  build_variant rvv-unroll 1 1
++fi
+diff --git a/scripts/run_cartpole_ara_rvv.py b/scripts/run_cartpole_ara_rvv.py
+new file mode 100644
+index 0000000..07e0492
+--- /dev/null
++++ b/scripts/run_cartpole_ara_rvv.py
+@@ -0,0 +1,360 @@
++#!/usr/bin/env python3
++"""Run CartPole on CVA6 + Ara and collect region counters."""
++import argparse
++import csv
++from fractions import Fraction
++import json
++import os
++from pathlib import Path
++import re
++import shutil
++import subprocess
++import sys
++import time
++from types import SimpleNamespace
++
++sys.dont_write_bytecode = True
++from run_closed_loop import (decode_cartpole, execute_pair, python_environment,
++                             require, sha, write_json)
++
++ROOT = Path(__file__).resolve().parents[1]
++REFERENCE_STEPS = 2
++RAM_BASE = 0x80000000
++PRELOAD_SIZE = 0x200000
++HEAP_END = 0x80FC0000
++RAM_END = 0x81000000
++SCHEMA = 4
++EVENT_IDS = ("1", "2", "10", "14", "15", "22")
++REGIONS = ("lsq", "h12", "dot_scalar", "axpy_scalar", "model_jac",
++           "dot_rvv", "axpy_rvv", "colblock")
++DETAIL_REGIONS = REGIONS + ("colblock_accum", "colblock_update")
++PROFILE_PREFIX = "RSHARC_ARA_PROFILE_V1 "
++
++
++def load_reference(archive):
++    manifest = json.loads((archive / "manifest.json").read_text())
++    path = archive / "referencias/F2-x86/capture.json"
++    require(sha(path) == manifest["archivos_sha256"][str(path.relative_to(archive))],
++            "Archived reference hash mismatch")
++    for src in ("src/dynamics/cartpole.py", "src/dynamics/base.py", "src/cartpole/config.json"):
++        reference_source = archive / "planta" / Path(src).name
++        require(sha(ROOT / src) == sha(reference_source),
++                f"Plant source differs from x86 reference: {src}")
++    return path, decode_cartpole(path, REFERENCE_STEPS), manifest["cartpole"]["umbrales"]
++
++
++def compare_rows(rows, reference, rules):
++    maxima = dict.fromkeys(rules["max_abs"], 0.0)
++    failures = []
++    for actual, expected in zip(rows, reference, strict=True):
++        for field in rules["identicos"]:
++            if actual[field] != expected[field]:
++                failures.append(dict(k=actual["k"], field=field,
++                                     actual=actual[field], expected=expected[field]))
++        for field, limit in rules["max_abs"].items():
++            got, want = actual[field], expected[field]
++            if got is None or want is None:
++                if got != want:
++                    failures.append(dict(k=actual["k"], field=field, actual=got, expected=want))
++                continue
++            if isinstance(want, list):
++                error = max(abs(a - b) for a, b in zip(got, want, strict=True))
++            else:
++                error = abs(got - want)
++            maxima[field] = max(maxima[field], error)
++            if error > limit:
++                failures.append(dict(k=actual["k"], field=field, error=error, limit=limit))
++    return dict(status="FAIL" if failures else "PASS", max_abs=maxima,
++                limits=rules["max_abs"], exact_fields=rules["identicos"], failures=failures)
++
++
++def check_elf(elf, prefix, variant, memory64, steps, profile="none"):
++    record = (elf.parent / "build-manifest.txt").read_text()
++    unroll = int(variant == "unroll")
++    rvv = variant != "baseline"
++    build_variant = f"rvv-{variant}" if rvv else variant
++    settings = dict(line.split("=", 1) for line in record.splitlines() if "=" in line)
++    required = dict(variant=build_variant, SLSQP_UNROLL=str(unroll), steps=str(steps),
++                    CARTPOLE_RVV=str(int(rvv)), CARTPOLE_COLBLOCK=str(int(rvv)),
++                    CARTPOLE_MEMORY64=str(memory64), profile_regions="off" if profile == "min" else "rvv",
++                    region_schema=str(SCHEMA if profile == "none" else 5), profile_group="A")
++    if profile != "none":
++        required.update(ara_profile=profile, boundary="ara-34bd3bc-vlenb-fence")
++    require(all(settings.get(key) == value for key, value in required.items()),
++            "ELF build options do not match the requested variant")
++    digest = sha(elf)
++    require(any(line.split() == [digest, str(elf)] for line in record.splitlines()),
++            "ELF hash differs from the compilation manifest")
++    headers = subprocess.check_output([f"{prefix}-readelf", "-hAlW", elf], text=True)
++    arch = re.search(r'Tag_RISCV_arch: "(rv64[^"]+)"', headers)
++    require(arch and "double-float ABI" in headers, "Expected RV64 with LP64D")
++    if rvv:
++        require(re.search(r"_v1p0(?:_|$)", arch[1]), "Expected RVV 1.0")
++    else:
++        require(not re.search(r"_(?:v\d|zve|zvl)", arch[1]), "Expected a scalar baseline ELF")
++    entry = re.search(r"Entry point address:\s*(0x[0-9a-f]+)", headers)
++    require(entry and int(entry[1], 16) == RAM_BASE, "Unexpected ELF entry address")
++    symtab = subprocess.check_output([f"{prefix}-nm", "-S", elf], text=True)
++
++    def symbol(name):
++        match = re.search(rf"^([0-9a-f]+)(?: ([0-9a-f]+))? \w {re.escape(name)}$", symtab, re.M)
++        require(match is not None, f"Missing ELF symbol {name}")
++        return int(match[1], 16), int(match[2] or "0", 16)
++
++    mailbox, mailbox_size = symbol("rsharc_cartpole_mailbox")
++    bss_start, bss_end = (symbol(n)[0] for n in ("__bss_start", "__bss_end"))
++    heap_start, heap_end = (symbol(n)[0] for n in ("__heap_start", "__heap_end"))
++    require(mailbox_size == 256 and mailbox % 64 == 0 and
++            RAM_BASE <= bss_start <= mailbox < mailbox + mailbox_size <= bss_end <= heap_start < heap_end,
++            "Invalid mailbox or heap layout")
++    require(heap_end == symbol("__stack_bottom")[0] == HEAP_END and
++            symbol("__stack_top")[0] == RAM_END, "Invalid stack layout")
++    load_ends = []
++    for line in headers.splitlines():
++        fields = line.split()
++        if fields[:1] != ["LOAD"]:
++            continue
++        va, pa, filesz, memsz = (int(n, 16) for n in fields[2:6])
++        require(va == pa and 0 <= filesz <= memsz and
++                RAM_BASE <= pa < pa + memsz <= heap_start, "Invalid ELF load segment")
++        if filesz:
++            require(pa + memsz <= RAM_BASE + PRELOAD_SIZE, "ELF exceeds Ara's 2 MiB preload window")
++            load_ends.append(pa + memsz)
++    require(load_ends, "Missing file-backed ELF load segment")
++    return dict(mailbox=hex(mailbox), heap_capacity=heap_end - heap_start,
++                preload_bytes=max(load_ends) - RAM_BASE, isa=arch[1], elf_sha256=digest)
++
++
++def read_profiles(log, mode="none"):
++    profiles = []
++    for line in log.splitlines():
++        if not line.startswith(PROFILE_PREFIX):
++            continue
++        profile = json.loads(line[len(PROFILE_PREFIX):])
++        require(profile["schema"] == (SCHEMA if mode == "none" else 5) and profile["k"] == len(profiles),
++                "Invalid profile schema or step")
++        regions = () if mode == "min" else DETAIL_REGIONS if mode == "detail" else REGIONS
++        require(set(profile["events"]) == (set() if mode == "min" else set(EVENT_IDS)) and set(profile["regions"]) == set(regions),
++                "Missing or unexpected counters")
++        if mode != "none":
++            require(profile.get("mode") == mode and profile["cycles"] > 0, "Invalid precision mode/cycles")
++            require(profile["instret"] is None if mode == "min" else profile["instret"] > 0,
++                    "Invalid instruction counter availability")
++        if mode == "detail":
++            r = profile["regions"]
++            require(r["colblock_accum"]["calls"] == r["colblock_update"]["calls"] > 0,
++                    "Missing or unequal COLBLOCK block samples")
++            require(r["colblock_accum"]["cycles"] + r["colblock_update"]["cycles"] <= r["colblock"]["cycles"],
++                    "COLBLOCK children exceed parent interval")
++        profiles.append(profile)
++    return profiles
++
++
++def save_profiles(out, profiles):
++    write_json(out / "counters.json", dict(schema=profiles[0]["schema"], steps=profiles))
++    with (out / "counters.csv").open("w", newline="") as file:
++        writer = csv.writer(file)
++        writer.writerow(("step", "region", "calls", "cycles", "instret"))
++        for step in profiles:
++            k = step["k"]
++            writer.writerow((k, "mpc", 1, step["cycles"], step["instret"]))
++            for name in step["regions"]:
++                region = step["regions"][name]
++                writer.writerow((k, name, region["calls"], region["cycles"], region["instret"]))
++
++
++def check_runner(ara, profile="none"):
++    output = ara / ("hardware/build/verilator-cartpole-rvv" if profile == "none" else
++                    "hardware/build/verilator-cartpole-precision")
++    if profile != "none":
++        expected = "34bd3bc152421b4601a7bf3d6e8e91ffb545c99e"
++        require((output / "ara-commit.txt").read_text().strip() == expected,
++                "Precision runner requires the audited Ara revision")
++        require(subprocess.check_output(["git", "-C", str(ara), "rev-parse", "HEAD"], text=True).strip() == expected,
++                "Ara revision changed since runner build")
++        subprocess.run(["git", "-C", str(ara), "diff", "--quiet", "HEAD", "--", "hardware/src", "Bender.lock"], check=True)
++    runner = output / "Vara_tb_verilator"
++    require(runner.is_file() and os.access(runner, os.X_OK) and shutil.which("stdbuf"),
++            "Build the Ara runner with scripts/build_cartpole_ara_runner.sh")
++    for line in (output / "cartpole-rvv.sha256").read_text().splitlines():
++        expected, path = line.split(maxsplit=1)
++        require(sha(path) == expected, f"Ara runner or source changed: {path}")
++    require(PROFILE_PREFIX.encode() in runner.read_bytes(), "Missing RVV profile bridge in runner")
++    return runner
++
++
++def delay_summary(rows, clock_hz, period):
++    states = [rows[0]["x_start"]]
++    sample = 0
++    missed = []
++    budget = clock_hz * period
++    for row in rows:
++        delay = Fraction(row["cycles"], clock_hz)
++        end = row["sample_end"]
++        require(row["sample_start"] == sample and end > sample and
++                row["missed_samples"] == end - sample - 1 and
++                row["delay_s"] == float(delay) and
++                row["t_apply"] == float(sample * period + delay) and
++                row["t_start"] == float(sample * period) and row["t_end"] == float(end * period),
++                f"Invalid delay calendar at step {row['k']}")
++        if row["cycles"] > budget:
++            missed.append(row["k"])
++        states += [row["x_at_apply"], *(entry["x"] for entry in row["samples"])]
++        sample = end
++    return dict(clock_hz=clock_hz, sample_period_s=float(period),
++                cycle_budget_per_sample=int(budget) if budget.denominator == 1 else float(budget),
++                completed_solves=len(rows), final_plant_time_s=rows[-1]["t_end"],
++                missed_samples=sum(row["missed_samples"] for row in rows),
++                solves_over_budget=missed,
++                min_delay_s=min(row["delay_s"] for row in rows),
++                max_delay_s=max(row["delay_s"] for row in rows),
++                max_abs_sampled_theta_rad=max(abs(x[1]) for x in states),
++                max_abs_sampled_cart_position_m=max(abs(x[0]) for x in states),
++                final_state=rows[-1]["x_end"],
++                solver_error_steps=[row["k"] for row in rows if row["solver_status"] < 0],
++                infeasible_steps=[row["k"] for row in rows if not row["is_feasible"]])
++
++
++def run(args):
++    require(args.timeout > 0 and 0 <= args.max_cycles <= 2**31 - 1, "Invalid simulation limits")
++    require(1 <= args.steps <= 64, "Steps must be between 1 and 64")
++    delayed = args.clock_hz is not None
++    require(args.profile == "none" or (not delayed and args.steps == 2 and args.variant == "unroll"),
++            "Precision comparison uses two fixed-calendar steps of the unrolled RVV variant")
++    if delayed:
++        require(args.clock_hz > 0, "Invalid target clock frequency")
++    else:
++        require(args.steps == REFERENCE_STEPS, "Only the two-step fixed-calendar reference is available")
++    rvv = args.variant != "baseline"
++    memory64 = int(rvv) if args.memory64 is None else args.memory64
++    build_variant = f"rvv-{args.variant}" if rvv else args.variant
++    suffix = "" if memory64 else "-no-memory64"
++    require(args.profile == "none" or memory64 == 1, "Precision comparison requires memory64=1")
++    profile_suffix = "profiled" if args.profile == "none" else f"precision-{args.profile}"
++    build = ROOT / "build" / f"ara-cartpole-{build_variant}-{profile_suffix}{suffix}"
++    elf = build / "ara" / str(args.steps) / "cartpole.elf"
++    layout = check_elf(elf, args.riscv_prefix, args.variant, memory64, args.steps, args.profile)
++    runner = check_runner(args.ara_root.resolve(), args.profile)
++    if not delayed:
++        ref_path, reference, rules = load_reference(args.archive)
++    config = json.loads((ROOT / "src/cartpole/config.json").read_text())
++    period = Fraction(str(config["system_parameters"]["sample_time"]))
++    require(period > 0, "Invalid sample period")
++    deps = python_environment()
++    env = os.environ.copy()
++    lib = str(args.ara_root.resolve() / "install/llvm20/usr/lib/x86_64-linux-gnu")
++    env["LD_LIBRARY_PATH"] = lib + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
++    env.update(MPC_MAILBOX_ADDRESS=layout["mailbox"], MPC_STEPS=str(args.steps),
++               MPC_IO_TIMEOUT_MS="60000", MPC_REGION_SCHEMA=str(SCHEMA if args.profile == "none" else 5))
++    if args.profile != "none":
++        env["MPC_PRECISION_MODE"] = "1" if args.profile == "min" else "2"
++    command = ["stdbuf", "-oL", "-eL", str(runner), "-c", str(args.max_cycles), "-l", f"ram,{elf},elf"]
++    if args.preflight:
++        completed = subprocess.run([runner, "-l", "list"], env=env, capture_output=True, text=True)
++        memory_range = f"LMA range [{RAM_BASE:#x}, {RAM_BASE + PRELOAD_SIZE - 1:#x}]"
++        require(completed.returncode in (0, 1) and "'ram' (64bits)" in completed.stdout
++                and memory_range in completed.stdout,
++                f"Ara did not report the expected preload range: {completed.stdout}{completed.stderr}")
++        if not delayed:
++            require(compare_rows(reference, reference, rules)["status"] == "PASS", "Invalid reference rules")
++        print(json.dumps(dict(status="READY", variant=args.variant, rvv=rvv, memory64=memory64, profile=args.profile, layout=layout,
++                              steps=args.steps, clock_hz=args.clock_hz, sample_period_s=float(period),
++                              command=command, reference=None if delayed else str(ref_path),
++                              python_environment=deps), indent=2))
++        return
++
++    require(args.out is not None, "--out is required for a simulation")
++    out = args.out.resolve()
++    plant_command = [sys.executable, "-B", str(ROOT / "scripts/run_closed_loop.py"),
++                     "plant", "--controller", "cartpole", "--steps", str(args.steps), "--out", str(out)]
++    manifest = dict(status="RUNNING", variant=args.variant, rvv=rvv, memory64=memory64, profile=args.profile,
++                    mode="ara-verilator", steps=args.steps, max_cycles=args.max_cycles,
++                    command=command, plant_command=plant_command, layout=layout,
++                    runner_sha256=sha(runner), timeout_seconds=args.timeout,
++                    python_environment=deps, sample_period_s=float(period),
++                    instruction_trace="discarded" if args.discard_instruction_trace else "saved",
++                    control_calendar="fixed sample time; previous force applied during each interval")
++    if delayed:
++        plant_command.extend(["--clock-hz", str(args.clock_hz)])
++        manifest.update(clock_hz=args.clock_hz,
++                        comparison_status="NOT_APPLICABLE",
++                        control_calendar="sample when idle; hold previous force until calculateControl "
++                                         "cycles / clock_hz; apply immediately; skip busy samples",
++                        plant_sources_sha256={p: sha(ROOT / p) for p in
++                                              ("scripts/run_closed_loop.py", "src/cartpole/config.json",
++                                               "src/dynamics/cartpole.py", "src/dynamics/base.py")})
++    else:
++        manifest.update(reference=str(ref_path), reference_sha256=sha(ref_path))
++    out.mkdir(parents=True, exist_ok=False)
++    # Preserve the actual binary, flags and compiler command lines, not just paths.
++    for source in (elf, elf.parent / "build-manifest.txt", build / "cartpole" / str(args.steps) / "build-config.txt",
++                   build / "nlopt/compile_commands.json"):
++        shutil.copy2(source, out / source.name)
++    manifest["build_manifest_sha256"] = sha(out / "build-manifest.txt")
++    manifest["measurement"] = ("mcycle only; no internal probes; instret=0 in capture means unavailable"
++                               if args.profile == "min" else "instrumented; cycles/instructions by region; global group A HPM")
++    if args.discard_instruction_trace:
++        # This CVA6 opens the trace unconditionally. Redirect only this run's file.
++        (out / "trace_hart_0.dasm").symlink_to("/dev/null")
++    write_json(out / "run.json", manifest)
++    print(f"RUNNING {args.variant} {out}", flush=True)
++    started = time.monotonic()
++    try:
++        execute_pair(command, SimpleNamespace(mode="verilator", timeout=args.timeout), env, out, manifest)
++        log = (out / "console.log").read_text()
++        require("RSHARC_MPC_CHANNEL_V1 controller=cartpole backend=ara-dpi" in log and
++                log.count("*** SUCCESS *** (tohost = 0)") == 1, "Ara completion marker missing")
++        capture = out / "capture.json"
++        rows = decode_cartpole(capture, args.steps)
++        profiles = read_profiles(log, args.profile)
++        require(len(profiles) == args.steps, "Expected a profile for every step")
++        for row, profile in zip(rows, profiles, strict=True):
++            instruction_ok = (row["instret"] == 0 and profile["instret"] is None) if args.profile == "min" else (
++                row["instret"] == profile["instret"] > 0)
++            require(row["cycles"] == profile["cycles"] > 0 and instruction_ok and
++                    row["heap_capacity"] == layout["heap_capacity"], "Counter or heap mismatch")
++        save_profiles(out, profiles)
++        manifest.update(execution_status="PASS", captured_steps=len(profiles), capture_sha256=sha(capture))
++        if delayed:
++            write_json(out / "delay-summary.json", delay_summary(rows, args.clock_hz, period))
++        else:
++            comparison = compare_rows(rows, reference, rules)
++            write_json(out / "comparison.json", comparison)
++            manifest["comparison_status"] = comparison["status"]
++            require(comparison["status"] == "PASS", "Numerical comparison failed. See comparison.json")
++        manifest["status"] = "PASS"
++        print(f"PASS {args.variant} {out}", flush=True)
++    except BaseException as error:
++        manifest.update(status="FAIL", error=str(error))
++        raise
++    finally:
++        manifest["host_seconds"] = time.monotonic() - started
++        pending = out / "run.json.tmp"
++        write_json(pending, manifest)
++        pending.replace(out / "run.json")
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--variant", required=True, choices=("baseline", "no-unroll", "unroll"))
++    parser.add_argument("--profile", choices=("none", "min", "detail"), default="none")
++    parser.add_argument("--memory64", type=int, choices=(0, 1), help="default: 0 for baseline, 1 for RVV")
++    parser.add_argument("--out", type=Path)
++    parser.add_argument("--steps", type=int, default=REFERENCE_STEPS)
++    parser.add_argument("--clock-hz", type=int, help="convert MPC cycles into plant delay at this clock")
++    parser.add_argument("--discard-instruction-trace", action="store_true")
++    parser.add_argument("--preflight", action="store_true")
++    parser.add_argument("--timeout", type=int, default=28800, help="wall timeout in seconds")
++    parser.add_argument("--max-cycles", type=int, default=1000000000, help="Verilator cycle cap; 0 disables it")
++    parser.add_argument("--ara-root", type=Path, default=ROOT.parent / "ara-34bd3bc")
++    parser.add_argument("--archive", type=Path, default=Path.home() / "plans/Implementacion_Ara_T01")
++    parser.add_argument("--riscv-prefix", default=os.environ.get("RISCV_PREFIX", str(
++        ROOT.parent / "R-SHARC-embedded-acc/compiles/toolchains/riscv64-unknown-elf-medany/bin/riscv64-unknown-elf")))
++    try:
++        run(parser.parse_args())
++    except (OSError, ValueError, subprocess.CalledProcessError) as error:
++        parser.exit(1, f"ARA_CARTPOLE_ERROR: {error}\n")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/run_cartpole_ara_precision.sh b/scripts/run_cartpole_ara_precision.sh
+new file mode 100644
+index 0000000..a5ada1d
+--- /dev/null
++++ b/scripts/run_cartpole_ara_precision.sh
+@@ -0,0 +1,28 @@
++#!/usr/bin/env bash
++# Build both ELFs first, then run sequentially on the same runner and plant.
++set -euo pipefail
++root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
++python="${PYTHON:-$root/.venv/bin/python}"
++out="${1:-$root/build/ara-precision/$(date +%Y%m%d-%H%M%S)}"
++mkdir -p "$(dirname -- "$out")"
++mkdir -- "$out"
++out="$(cd -- "$out" && pwd -P)"
++printf 'RESULT_DIR=%s\n' "$out"
++bash "$root/scripts/build_cartpole_ara_runner.sh" > "$out/build-runner.log" 2>&1
++for profile in min detail; do
++  CARTPOLE_ARA_PROFILE="$profile" CARTPOLE_MEMORY64=1 CARTPOLE_STEPS=2 \
++    bash "$root/scripts/build_cartpole_ara_rvv.sh" unroll > "$out/build-$profile.log" 2>&1
++done
++extra=()
++if [[ -n "${ARA_ROOT:-}" ]]; then extra+=(--ara-root "$ARA_ROOT"); fi
++if [[ -n "${ARA_REFERENCE_ARCHIVE:-}" ]]; then extra+=(--archive "$ARA_REFERENCE_ARCHIVE"); fi
++for profile in min detail; do
++  "$python" -B "$root/scripts/run_cartpole_ara_rvv.py" --variant unroll --memory64 1 \
++    --profile "$profile" --preflight "${extra[@]}" > "$out/preflight-$profile.json"
++done
++for profile in min detail; do
++  "$python" -B "$root/scripts/run_cartpole_ara_rvv.py" --variant unroll --memory64 1 \
++    --profile "$profile" --out "$out/$profile" --discard-instruction-trace "${extra[@]}"
++done
++"$python" -B "$root/scripts/compare_ara_precision.py" "$out/min" "$out/detail" \
++  --clock-hz "${REPORT_CLOCK_HZ:-625000000}" --out "$out/comparison"
+diff --git a/scripts/compare_ara_precision.py b/scripts/compare_ara_precision.py
+new file mode 100644
+index 0000000..f272de5
+--- /dev/null
++++ b/scripts/compare_ara_precision.py
+@@ -0,0 +1,65 @@
++#!/usr/bin/env python3
++"""Compare a matched two-step Ara min/detail pair; never subtract per-probe constants."""
++import argparse
++import csv
++import json
++from pathlib import Path
++
++from run_closed_loop import comparison_cartpole, decode_cartpole, require, sha, write_json
++from run_cartpole_ara_rvv import read_profiles
++
++def compare(minimum, detailed, clock_hz):
++    require(clock_hz > 0, "Clock must be positive")
++    entries = []
++    for folder, mode in ((minimum, "min"), (detailed, "detail")):
++        run = json.loads((folder / "run.json").read_text())
++        require(run["status"] == "PASS" and run["profile"] == mode and run["steps"] == 2,
++                f"Expected completed two-step {mode} run")
++        require(run["variant"] == "unroll" and run["rvv"] and run["memory64"] == 1,
++                "Both runs must use RVV, COLBLOCK, unrolling and memory64")
++        require("clock_hz" not in run, "Latency feedback changes the workload; use fixed calendar")
++        require(sha(folder / "capture.json") == run["capture_sha256"], "Capture hash mismatch")
++        require(sha(folder / "cartpole.elf") == run["layout"]["elf_sha256"], "ELF hash mismatch")
++        require(sha(folder / "build-manifest.txt") == run["build_manifest_sha256"], "Build manifest hash mismatch")
++        rows = decode_cartpole(folder / "capture.json", 2)
++        profiles = read_profiles((folder / "console.log").read_text(), mode)
++        saved = json.loads((folder / "counters.json").read_text())
++        require(len(profiles) == 2 and profiles == saved["steps"], "Counter/log mismatch")
++        require(all(p["cycles"] == r["cycles"] for p, r in zip(profiles, rows, strict=True)), "Cycle mismatch")
++        entries.append((run, rows))
++    a, b = entries
++    for key in ("runner_sha256", "python_environment", "reference_sha256", "control_calendar", "sample_period_s"):
++        require(a[0][key] == b[0][key], f"Different {key}")
++    math = comparison_cartpole(a[1], b[1])
++    require(math["all_available_math_fields_exact"],
++            f"Different mathematical workload: {math['first_exact_differences']}")
++    result = []
++    for left, right in zip(a[1], b[1], strict=True):
++        c0, c1 = left["cycles"], right["cycles"]
++        require(c0 > 0 and c1 > 0, "Invalid cycles")
++        result.append(dict(k=left["k"], min_cycles=c0, detail_cycles=c1,
++                           delta_cycles=c1-c0, perturbation_percent=100*(c1/c0-1),
++                           min_time_ms=1000*c0/clock_hz, detail_time_ms=1000*c1/clock_hz))
++    c0=sum(r["min_cycles"] for r in result); c1=sum(r["detail_cycles"] for r in result)
++    return dict(status="PASS", math_exact_between_runs=True, clock_hz=clock_hz, steps=result,
++                min_cycles_total=c0, detail_cycles_total=c1,
++                perturbation_percent_total=100*(c1/c0-1),
++                note="Includes serialization, compiler/layout and probe effects. Minimal still includes two cycle reads and the common completion boundary. Do not subtract a constant from each region.")
++
++
++def main():
++    p=argparse.ArgumentParser(description=__doc__)
++    p.add_argument("minimum", type=Path); p.add_argument("detailed", type=Path)
++    p.add_argument("--out", type=Path, required=True)
++    p.add_argument("--clock-hz", type=int, default=625000000, help="report conversion only; no plant feedback")
++    args=p.parse_args()
++    report=compare(args.minimum,args.detailed,args.clock_hz)
++    args.out.mkdir(parents=True,exist_ok=False)
++    write_json(args.out/"comparison.json",report)
++    with (args.out/"comparison.csv").open("w",newline="") as f:
++        w=csv.DictWriter(f,fieldnames=list(report["steps"][0]));w.writeheader();w.writerows(report["steps"])
++    print(json.dumps(report,indent=2))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/patches/README_ARA_PRECISION.md b/scripts/patches/README_ARA_PRECISION.md
+new file mode 100644
+index 0000000..ca3cf4d
+--- /dev/null
++++ b/scripts/patches/README_ARA_PRECISION.md
+@@ -0,0 +1,139 @@
++# CartPole en ARA: comparación de profiling mínimo y detallado
++
++Preparado el 2026-12-01. **No se han lanzado estas simulaciones en Héctor.** Se
++preparan dos ejecuciones de los mismos dos pasos (`k=0,1`), ambas con RVV,
++COLBLOCK, desenrollamiento de SLSQP y `memory64`. La única diferencia solicitada
++es la instrumentación. Se conserva el calendario fijo y la referencia x86 de la
++campaña anterior; no se realimenta el tiempo medido a la planta.
++
++## Medidas que enviará cada ejecución
++
++| Configuración | MPC completo | Regiones internas |
++|---|---|---|
++| `CARTPOLE_ARA_PROFILE=min` | Dos lecturas de `mcycle`, diferencia por paso | Ninguna sonda; tampoco se leen instrucciones ni HPM |
++| `CARTPOLE_ARA_PROFILE=detail` | `mcycle`, `minstret` y seis HPM del grupo A | Ciclos, instrucciones y llamadas acumuladas por paso |
++
++En `detail`, los seis selectores globales son los siguientes. Son eventos de
++CVA6, no contadores de utilización de las lanes de ARA.
++
++| Registro | ID | Evento seleccionado |
++|---|---|---|
++| `mhpmcounter3` | 1 | Refills de I-cache |
++| `mhpmcounter4` | 2 | Misses de lectura de D-cache (asignaciones MSHR en la configuración WT) |
++| `mhpmcounter5` | 10 | Predicciones de salto incorrectas |
++| `mhpmcounter6` | 14 | Ciclos con scoreboard lleno |
++| `mhpmcounter7` | 15 | Ciclos sin instrucción válida en la salida de fetch |
++| `mhpmcounter8` | 22 | Señal RAW contabilizada por el RTL; no todos los stalls |
++
++Los eventos HPM se leen **solo alrededor del MPC completo**. No se envían HPM
++por región, ni se puede atribuir el RAW global a un bucle con esta campaña. Las
++señales no forman categorías excluyentes. `minstret` cuenta instrucciones
++retiradas, no operaciones elementales ejecutadas por todas las lanes vectoriales.
++
++Las diez regiones de `detail` son `lsq`, `h12`, `dot_scalar`, `axpy_scalar`,
++`model_jac`, `dot_rvv`, `axpy_rvv`, `colblock`, `colblock_accum` y
++`colblock_update`. Las ocho primeras proceden de Héctor. Las dos nuevas separan,
++por bloque de columnas, la acumulación de productos y la actualización de la
++matriz de COLBLOCK. La segunda incluye máscara, escalado y actualización del
++pivote. No hay sondas dentro de cada iteración de los bucles de filas. El
++`vsetvl` inicial y la gestión del bloque quedan en el padre `colblock`.
++
++Las regiones son inclusivas: LSQ contiene H12 y H12 contiene sus kernels.
++No sumar padres e hijos. Calcular el porcentaje de una región usando el MPC
++de la **misma ejecución detallada**; no presentarlo como un reparto exacto del
++tiempo de la ejecución mínima.
++
++## Cambios exactos y procedencia
++
++| Archivos | Cambio |
++|---|---|
++| `Makefile` | Importa el modo `rvv` de Héctor y añade el selector `none/min/detail`, con combinaciones válidas comprobadas y flags registrados. |
++| `src/common/cva6_profile.h` | Conserva los modos anteriores; añade las dos regiones COLBLOCK, sincronización específica de ARA y paquete de esquema 5. |
++| `src/cartpole/main.cpp` | Selecciona la medida mínima o detallada alrededor de `calculateControl`; exporta el paquete fuera del intervalo medido. |
++| `src/cartpole/rvv/kernels.h` | Añade únicamente sondas condicionales y una dependencia de compilador entre las dos fases de COLBLOCK; conserva las operaciones matemáticas. |
++| `scripts/patches/nlopt-rvv-dot-axpy.patch` | Recupera de Héctor la separación de DOT/AXPY escalares, DOT/AXPY RVV y COLBLOCK; sigue aplicándose después de `nlopt-regions.patch`. |
++| `src/ara/` | Incorpora arranque, soporte bare-metal y testbench del port de Héctor; adapta `ara_bridge.hpp` a esquema 5 conservando esquema 4. |
++| `scripts/build_cartpole_ara_{rvv,runner}.sh` | Integra los scripts de Héctor, usa el port versionado aquí y genera ELFs y runner separados para esta campaña. |
++| `scripts/run_cartpole_ara_rvv.py` | Integra el lanzador de Héctor; valida modo/paquetes/resultados y conserva ELF, flags, comandos de compilación y hashes. |
++| `scripts/run_closed_loop.py` | Recupera la integración de retardos que ya existía en Héctor; esta comparación no activa esa opción. |
++| `scripts/run_cartpole_ara_precision.sh` | Compila ambos ELFs, comprueba el entorno, ejecuta `min` y después `detail` y compara los resultados. |
++| `scripts/compare_ara_precision.py` | Exige mismo runner, referencia, calendario y resultados matemáticos exactos; calcula perturbación por paso y agregada. |
++| `tests/ara_precision/` | Pruebas del puente, lectura de paquetes, comparación y equivalencia matemática de kernels instrumentados. |
++
++No se cambia el algoritmo ni el RTL. Se integra lo recibido en
++`Resultados_hector/fuentes_ara/`; esa carpeta y los resultados no necesitan
++entrar en el commit. El runner nuevo se guarda en
++`ara-34bd3bc/hardware/build/verilator-cartpole-precision`, separado del anterior.
++Reutiliza el modelo Verilator ya generado en `hardware/build/verilator`: ese
++modelo debe corresponder al RTL y configuración de la campaña (port de 2 lanes).
++
++## Límite de medida y perturbación
++
++Ambas ejecuciones usan `csrr vlenb; fence rw,rw` en los límites del MPC. En la
++revisión de ARA fijada, el acceso a CSR vectorial espera a que ARA esté inactivo;
++el fence completa las escrituras pendientes. La ejecución detallada usa además
++esta frontera en los kernels vectoriales. La dependencia `+vr` obliga a producir
++los vectores de acumulación antes de medir el cambio de fase de COLBLOCK.
++
++Esta sincronización es específica de
++[ARA 34bd3bc](https://github.com/pulp-platform/ara/blob/34bd3bc152421b4601a7bf3d6e8e91ffb545c99e/hardware/src/ara_dispatcher.sv)
++y del [CVA6 fijado por Bender](https://github.com/pulp-platform/cva6/blob/99eac9a649001bdf5b8f9da52e0ca73d5c48db1c/core/acc_dispatcher.sv).
++No es una garantía general de la ISA RVV. Se comprueba la revisión de ARA y se
++rechazan cambios locales en `hardware/src` y `Bender.lock`. Los hashes guardados
++identifican el runner usado; no certifican por sí solos que un modelo generado
++antiguo esté actualizado. La comprobación temporal final queda pendiente del RTL
++de Héctor; Spike solo valida aquí la funcionalidad.
++
++`min` es una referencia de instrumentación mínima, no una ejecución sin ninguna
++medida: conserva dos lecturas de ciclos y la frontera común de finalización.
++En su captura binaria `instret=0` significa no medido; en `counters.json` se
++exporta `instret: null`, `events: {}` y `regions: {}`. En ambos modos se envía
++el esquema 5 de 952 bytes, fuera del intervalo del MPC.
++
++La perturbación será `100 * (cycles_detail / cycles_min - 1)`. Incluye sondas,
++serialización interna y cambios de compilación/disposición del binario; no se
++resta una constante a cada región. Se comparan estados, controles, costes y
++estados del solver entre ambas ejecuciones, además de la validación x86.
++La conversión usa 625 MHz por defecto: 100 ms equivalen a 62.500.000 ciclos.
++Es una frecuencia de análisis, no una frecuencia de FPGA demostrada ni una
++opción de realimentación de retardo.
++
++## Lanzamiento en Héctor tras actualizar el repositorio
++
++Desde la ventana de tmux elegida, con el ARA y la referencia ya instalados:
++
++```bash
++cd ~/Repositorios/R-SHARC-FPGA
++bash scripts/run_cartpole_ara_precision.sh
++```
++
++Se pueden indicar `ARA_ROOT`, `RISCV_PREFIX`, `PYTHON` y
++`ARA_REFERENCE_ARCHIVE` si difieren de los valores de Héctor. El último apunta a
++la carpeta `Implementacion_Ara_T01` con `manifest.json`, `referencias/F2-x86` y
++`planta`. La carpeta de resultados se muestra al iniciar y puede pasarse como
++primer argumento; debe ser nueva. No se sobrescriben resultados anteriores.
++Los límites predeterminados son 1.000 millones de ciclos por ejecución y ocho
++horas de tiempo de host, no por paso.
++
++Resultados: `min/` y `detail/` contienen `run.json`, `capture.json`,
++`counters.json`, `counters.csv`, `console.log`, ELF, manifiesto, configuración y
++comandos de compilación. `comparison/comparison.{json,csv}` contiene la
++comparación. Un `PASS` exige acabar los dos pasos y superar las comprobaciones;
++no demuestra cumplimiento del periodo de muestreo.
++
++## Parches y validación local
++
++`ara-precision.patch` registra los cambios de código, pruebas y esta nota desde
++el HEAD previo `19f7089`. También incluye la actualización del parche NLopt,
++porque es una entrada de compilación. No incluye resultados ni los cuatro
++parches acumulados regenerados por separado (`makefile.patch`, `main.cpp.patch`,
++`cva6_profile.h.patch` y `run_closed_loop.py.patch`), cuya base histórica sigue
++siendo `28359b8f72ef864c0e8770d5b15ef17983fa8a33`. Los parches son un registro;
++al recibir el commit por Git no hay que aplicarlos de nuevo manualmente.
++
++Validado localmente: compilación de ambos ELFs bare-metal; sin símbolos sin
++resolver y dentro de la ventana de precarga; desensamblado de `min` con dos
++lecturas `mcycle` y ninguna de instrucciones/HPM; pruebas del puente y del
++comparador; 4.496.162 comprobaciones matemáticas exactas de los kernels con las
++sondas detalladas en Spike. No se ha compilado ni ejecutado el runner real de
++ARA localmente porque ese checkout/modelo está en Héctor.
+diff --git a/src/ara/ara_bridge.hpp b/src/ara/ara_bridge.hpp
+new file mode 100644
+index 0000000..de5916d
+--- /dev/null
++++ b/src/ara/ara_bridge.hpp
+@@ -0,0 +1,330 @@
++#pragma once
++
++#include "Vara_tb_verilator__Dpi.h"
++#include "cartpole_channel.hpp"
++#include "cva6_profile.h"
++#include "verilator_sim_ctrl.h"
++
++#include <array>
++#include <bit>
++#include <cerrno>
++#include <chrono>
++#include <cinttypes>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <iterator>
++#include <limits>
++#include <stdexcept>
++#include <string>
++
++#include <fcntl.h>
++#include <poll.h>
++#include <unistd.h>
++
++namespace ara_cartpole {
++inline constexpr char ram_scope[] = "TOP.ara_tb_verilator.dut.i_ara_soc.i_dram";
++inline constexpr std::uint64_t ram_base = 0x80000000;
++inline constexpr std::uint64_t ram_size = 16 * 1024 * 1024;
++inline constexpr std::uint64_t preload_size = 2 * 1024 * 1024;
++
++inline std::uint64_t setting(const char* key) {
++  const char* value = std::getenv(key);
++  if (!value || *value < '0' || *value > '9') {
++    throw std::runtime_error(std::string("Missing or invalid setting: ") + key);
++  }
++  char* end = nullptr;
++  errno = 0;
++  const auto result = std::strtoull(value, &end, 0);
++  if (errno || *end) throw std::runtime_error(std::string("Invalid setting: ") + key);
++  return result;
++}
++
++class SRAM {
++ public:
++  explicit SRAM(std::uint64_t address, std::size_t size = sizeof(CartpoleMailbox)) {
++    if (address < ram_base || address % alignof(CartpoleMailbox) != 0 ||
++        size > ram_size || address - ram_base > ram_size - size) {
++      throw std::runtime_error("MPC data outside SRAM or misaligned");
++    }
++    index_ = static_cast<int>((address - ram_base) / 8);
++  }
++
++  svScope select() {
++    if (!scope_) scope_ = svGetScopeFromName(ram_scope);
++    if (!scope_) throw std::runtime_error("MPC SRAM DPI scope unavailable");
++    return svSetScope(scope_);
++  }
++
++  std::uint64_t read(std::size_t offset) const {
++    svBitVecVal data[16]{};
++    if (!simutil_get_mem(index_ + static_cast<int>(offset / 8), data)) {
++      throw std::runtime_error("MPC SRAM DPI read failed");
++    }
++    return std::uint64_t(data[0]) | (std::uint64_t(data[1]) << 32);
++  }
++
++  void write(std::size_t offset, std::uint64_t value) const {
++    svBitVecVal data[16]{static_cast<svBitVecVal>(value),
++                         static_cast<svBitVecVal>(value >> 32)};
++    if (!simutil_set_mem(index_ + static_cast<int>(offset / 8), data)) {
++      throw std::runtime_error("MPC SRAM DPI write failed");
++    }
++  }
++
++ private:
++  int index_;
++  svScope scope_ = nullptr;
++};
++
++class PipeChannel final : public SimCtrlExtension {
++ public:
++  PipeChannel(VerilatorSimCtrl& sim, const CData& reset_n, const QData& exit_signal)
++      : sim_(sim), reset_n_(reset_n), exit_signal_(exit_signal), ram_(setting("MPC_MAILBOX_ADDRESS")),
++        request_fd_(pipe_fd("MPC_REQUEST_FD", O_RDONLY)),
++        response_fd_(pipe_fd("MPC_RESPONSE_FD", O_WRONLY)), steps_(setting("MPC_STEPS")) {
++    if (!steps_ || steps_ > 64) throw std::runtime_error("Invalid MPC_STEPS");
++    const auto timeout_ms = setting("MPC_IO_TIMEOUT_MS");
++    if (!timeout_ms || timeout_ms > 3600000) throw std::runtime_error("Invalid MPC_IO_TIMEOUT_MS");
++    timeout_ = std::chrono::milliseconds(timeout_ms);
++    if (std::getenv("MPC_REGION_SCHEMA")) {
++      schema_ = setting("MPC_REGION_SCHEMA");
++      if (schema_ != 4 && schema_ != 5) throw std::runtime_error("MPC expected schema 4 or 5");
++      if (schema_ == 5) {
++        precision_mode_ = setting("MPC_PRECISION_MODE");
++        if (precision_mode_ != 1 && precision_mode_ != 2)
++          throw std::runtime_error("MPC invalid precision mode");
++      }
++      collect_profile_ = true;
++    }
++    std::fprintf(stderr, "RSHARC_MPC_CHANNEL_V1 controller=cartpole backend=ara-dpi\n");
++  }
++
++  void OnClock(unsigned long) override {
++    if (!reset_n_) {
++      reset_seen_ = true;
++      return;
++    }
++    if (!reset_seen_ || failed_) return;
++    // The RTL consumes the EOC pulse on this edge and may clear it during eval().
++    if (exit_signal_ & 1) eoc_ = exit_signal_;
++    if (complete()) return;
++    try {
++      const auto old_scope = ram_.select();
++      try {
++        exchange();
++      } catch (...) {
++        svSetScope(old_scope);
++        throw;
++      }
++      svSetScope(old_scope);
++    } catch (const std::exception& error) {
++      failed_ = true;
++      std::fprintf(stderr, "MPC_CHANNEL_ERROR: %s\n", error.what());
++      sim_.RequestStop(false);
++    }
++  }
++
++  bool failed() const { return failed_; }
++  bool complete() const { return responses_ == steps_; }
++  std::uint64_t eoc() const { return eoc_; }
++
++ private:
++  static int pipe_fd(const char* key, int access) {
++    const auto value = setting(key);
++    if (value <= 2 || value > std::numeric_limits<int>::max()) {
++      throw std::runtime_error(std::string("Invalid pipe descriptor: ") + key);
++    }
++    const int fd = static_cast<int>(value);
++    const int flags = fcntl(fd, F_GETFL);
++    if (flags < 0 || (flags & O_ACCMODE) != access || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
++      throw std::runtime_error(std::string("Invalid pipe descriptor: ") + key);
++    }
++    return fd;
++  }
++
++  template <std::size_t N>
++  void transfer(int fd, std::uint64_t (&words)[N], bool reading) const {
++    auto* data = reinterpret_cast<unsigned char*>(words);
++    std::size_t remaining = sizeof(words);
++    const auto deadline = std::chrono::steady_clock::now() + timeout_;
++    const char* name = reading ? "request" : "response";
++    while (remaining) {
++      const auto left = deadline - std::chrono::steady_clock::now();
++      if (left <= std::chrono::steady_clock::duration::zero()) {
++        throw std::runtime_error(std::string("MPC ") + name + " timeout");
++      }
++      pollfd ready{fd, static_cast<short>(reading ? POLLIN : POLLOUT), 0};
++      const int status = poll(&ready, 1, static_cast<int>(std::chrono::ceil<std::chrono::milliseconds>(left).count()));
++      if (status < 0 && errno == EINTR) continue;
++      if (status == 0) throw std::runtime_error(std::string("MPC ") + name + " timeout");
++      if (status < 0) throw std::runtime_error(std::string("MPC ") + name + " poll failed");
++
++      const auto size = reading ? ::read(fd, data, remaining) : ::write(fd, data, remaining);
++      if (size < 0 && (errno == EINTR || errno == EAGAIN)) continue;
++      if (size == 0 && reading) throw std::runtime_error("MPC request EOF");
++      if (size < 0 && !reading && errno == EPIPE) throw std::runtime_error("MPC response pipe closed");
++      if (size <= 0) throw std::runtime_error(std::string("MPC ") + name + " I/O error");
++      data += size;
++      remaining -= size;
++    }
++  }
++
++  void log_precision(const CartpoleStepOutput& reply) const {
++    constexpr auto descriptor = offsetof(CartpoleMailbox, reserved);
++    static_assert(sizeof(cva6_ara_profile_packet) == 952);
++    if (ram_.read(descriptor) != CVA6_REGION_MAGIC ||
++        ram_.read(descriptor + 16) != sizeof(cva6_ara_profile_packet))
++      throw std::runtime_error("Invalid precision descriptor");
++    const SRAM packet_ram(ram_.read(descriptor + 8), sizeof(cva6_ara_profile_packet));
++    std::array<std::uint64_t, sizeof(cva6_ara_profile_packet) / 8> words{};
++    for (std::size_t i = 0; i < words.size(); ++i) words[i] = packet_ram.read(i * 8);
++    const auto p = std::bit_cast<cva6_ara_profile_packet>(words);
++    const bool minimal = precision_mode_ == 1;
++    if (p.schema != 5 || p.mode != precision_mode_ || p.k != reply.k ||
++        p.global.available != 1 || p.global.cycles == 0 || p.global.cycles != reply.cycles ||
++        p.global.instret != reply.instret || p.region_count != (minimal ? 0 : 10))
++      throw std::runtime_error("Precision packet does not match reply");
++    if (minimal && p.global.instret != 0)
++      throw std::runtime_error("Minimal profile must not report instructions");
++    for (unsigned i = 0; i < 6; ++i) {
++      if (p.event_ids[i] != (minimal ? 0 : cva6_profile_event_ids[i]) ||
++          (minimal && p.global.events[i] != 0))
++        throw std::runtime_error("Invalid precision HPM availability");
++    }
++    for (unsigned i = 0; i < 10; ++i) {
++      const auto& r = p.regions[i];
++      if (minimal) {
++        if (r.available || r.cycles || r.instret || p.calls[i])
++          throw std::runtime_error("Unexpected internal minimal counters");
++      } else if (r.available != 1 || r.cycles > p.global.cycles ||
++                 r.instret > p.global.instret ||
++                 (p.calls[i] ? !r.cycles || !r.instret : r.cycles || r.instret)) {
++        throw std::runtime_error("Invalid detailed region");
++      }
++    }
++    const char* names[] = {"lsq", "h12", "dot_scalar", "axpy_scalar", "model_jac",
++                          "dot_rvv", "axpy_rvv", "colblock", "colblock_accum", "colblock_update"};
++    std::fprintf(stderr, "RSHARC_ARA_PROFILE_V1 {\"schema\":5,\"mode\":\"%s\",\"k\":%" PRIu64
++                 ",\"cycles\":%" PRIu64 ",\"instret\":", minimal ? "min" : "detail", p.k, p.global.cycles);
++    if (minimal) std::fputs("null,\"events\":{}", stderr);
++    else {
++      std::fprintf(stderr, "%" PRIu64 ",\"events\":{", p.global.instret);
++      for (unsigned i = 0; i < 6; ++i)
++        std::fprintf(stderr, "%s\"%" PRIu64 "\":%" PRIu64, i ? "," : "", p.event_ids[i], p.global.events[i]);
++      std::fputc('}', stderr);
++    }
++    std::fputs(",\"regions\":{", stderr);
++    for (unsigned i = 0; i < p.region_count; ++i)
++      std::fprintf(stderr, "%s\"%s\":{\"calls\":%" PRIu64 ",\"cycles\":%" PRIu64
++                   ",\"instret\":%" PRIu64 "}", i ? "," : "", names[i],
++                   p.calls[i], p.regions[i].cycles, p.regions[i].instret);
++    std::fputs("}}\n", stderr);
++    std::fflush(stderr);
++  }
++
++  void log_profile(const CartpoleStepOutput& reply) const {
++    if (schema_ == 5) { log_precision(reply); return; }
++    constexpr auto descriptor = offsetof(CartpoleMailbox, reserved);
++    static_assert(sizeof(cva6_rvv_region_packet) == 776);
++    if (ram_.read(descriptor) != CVA6_REGION_MAGIC ||
++        ram_.read(descriptor + 16) != sizeof(cva6_rvv_region_packet)) {
++      throw std::runtime_error("Missing or invalid MPC RVV profile descriptor");
++    }
++    const SRAM packet_ram(ram_.read(descriptor + 8), sizeof(cva6_rvv_region_packet));
++    std::array<std::uint64_t, sizeof(cva6_rvv_region_packet) / 8> words{};
++    for (std::size_t i = 0; i < words.size(); ++i) words[i] = packet_ram.read(i * 8);
++    const auto packet = std::bit_cast<cva6_rvv_region_packet>(words);
++    const auto& base = packet.base;
++    const auto& global = base.global;
++    if (base.schema != 4 || base.k != reply.k || global.available != 1 ||
++        global.cycles != reply.cycles || global.instret != reply.instret) {
++      throw std::runtime_error("MPC RVV profile does not match reply");
++    }
++    for (std::size_t i = 0; i < std::size(base.event_ids); ++i) {
++      if (base.event_ids[i] != cva6_profile_event_ids[i])
++        throw std::runtime_error("MPC RVV profile HPM selectors mismatch");
++    }
++    const auto valid_region = [&global](const cva6_profile_sample& sample, std::uint64_t calls) {
++      return sample.available == 1 && sample.cycles <= global.cycles &&
++          sample.instret <= global.instret &&
++          (calls ? sample.cycles > 0 && sample.instret > 0 : sample.cycles == 0 && sample.instret == 0);
++    };
++    for (std::size_t i = 0; i < std::size(base.regions); ++i) {
++      if (!valid_region(base.regions[i], base.calls[i]))
++        throw std::runtime_error("Invalid MPC base region counters");
++    }
++    for (std::size_t i = 0; i < std::size(packet.regions); ++i) {
++      if (!valid_region(packet.regions[i], packet.calls[i]))
++        throw std::runtime_error("Invalid MPC vector region counters");
++    }
++    const char* base_names[] = {"lsq", "h12", "dot_scalar", "axpy_scalar", "model_jac"};
++    const char* rvv_names[] = {"dot_rvv", "axpy_rvv", "colblock"};
++    static_assert(std::size(base_names) == CP_BASE_REGION_COUNT);
++    static_assert(std::size(rvv_names) == CP_RVV_REGION_COUNT);
++    std::fprintf(stderr, "RSHARC_ARA_PROFILE_V1 {\"schema\":4,\"k\":%" PRIu64
++        ",\"cycles\":%" PRIu64 ",\"instret\":%" PRIu64 ",\"events\":{",
++        base.k, global.cycles, global.instret);
++    for (std::size_t i = 0; i < std::size(base.event_ids); ++i) {
++      std::fprintf(stderr, "%s\"%" PRIu64 "\":%" PRIu64,
++          i ? "," : "", base.event_ids[i], global.events[i]);
++    }
++    std::fputs("},\"regions\":{", stderr);
++    const auto log_region = [](const char* name, const cva6_profile_sample& sample,
++                               std::uint64_t calls, bool comma) {
++      std::fprintf(stderr, "%s\"%s\":{\"calls\":%" PRIu64 ",\"cycles\":%" PRIu64
++          ",\"instret\":%" PRIu64 "}", comma ? "," : "", name, calls, sample.cycles, sample.instret);
++    };
++    for (std::size_t i = 0; i < std::size(base_names); ++i)
++      log_region(base_names[i], base.regions[i], base.calls[i], i != 0);
++    for (std::size_t i = 0; i < std::size(rvv_names); ++i)
++      log_region(rvv_names[i], packet.regions[i], packet.calls[i], true);
++    std::fputs("}}\n", stderr);
++    std::fflush(stderr);
++  }
++
++  void exchange() {
++    const auto state = ram_.read(offsetof(CartpoleMailbox, state));
++    if (state == 1) {
++      if (requests_ != responses_) throw std::runtime_error("Overlapping MPC request");
++      std::uint64_t input[sizeof(CartpoleStepInput) / 8];
++      transfer(request_fd_, input, true);
++      if (input[0] != requests_) throw std::runtime_error("MPC request sequence");
++      for (std::size_t i = 0; i < std::size(input); ++i) {
++        ram_.write(offsetof(CartpoleMailbox, input) + i * 8, input[i]);
++      }
++      ++requests_;
++      ram_.write(offsetof(CartpoleMailbox, state), 2);
++    } else if (state == 3) {
++      if (requests_ != responses_ + 1) throw std::runtime_error("Unexpected MPC response");
++      std::uint64_t output[sizeof(CartpoleStepOutput) / 8];
++      for (std::size_t i = 0; i < std::size(output); ++i) {
++        output[i] = ram_.read(offsetof(CartpoleMailbox, output) + i * 8);
++      }
++      if (output[0] != responses_) throw std::runtime_error("MPC response sequence");
++      if (collect_profile_) log_profile(std::bit_cast<CartpoleStepOutput>(output));
++      transfer(response_fd_, output, false);
++      ++responses_;
++      ram_.write(offsetof(CartpoleMailbox, state), 0);
++    } else if (state != 0 && state != 2) {
++      throw std::runtime_error("Invalid MPC mailbox state");
++    }
++  }
++
++  VerilatorSimCtrl& sim_;
++  const CData& reset_n_;
++  const QData& exit_signal_;
++  SRAM ram_;
++  int request_fd_;
++  int response_fd_;
++  std::uint64_t steps_;
++  std::chrono::milliseconds timeout_{};
++  std::uint64_t requests_ = 0;
++  std::uint64_t responses_ = 0;
++  std::uint64_t eoc_ = 0;
++  bool reset_seen_ = false;
++  bool failed_ = false;
++  std::uint64_t schema_ = 4, precision_mode_ = 0;
++  bool collect_profile_ = false;
++};
++}  // namespace ara_cartpole
+diff --git a/src/ara/ara_cartpole_tb.cpp b/src/ara/ara_cartpole_tb.cpp
+new file mode 100644
+index 0000000..5a73184
+--- /dev/null
++++ b/src/ara/ara_cartpole_tb.cpp
+@@ -0,0 +1,46 @@
++// Derived from hardware/tb/verilator/ara_tb.cpp.
++// Copyright 2021 ETH Zurich and University of Bologna.
++// SPDX-License-Identifier: SHL-0.51
++#include "ara_bridge.hpp"
++#include "verilated_toplevel.h"
++#include "verilator_memutil.h"
++
++#include <csignal>
++#include <iostream>
++#include <memory>
++
++int main(int argc, char** argv) {
++  auto tb = std::make_unique<ara_tb_verilator>();
++  VerilatorMemUtil memutil;
++  auto& sim = VerilatorSimCtrl::GetInstance();
++  sim.SetTop(tb.get(), &tb->clk_i, &tb->rst_ni, VerilatorSimCtrlFlags::ResetPolarityNegative);
++  // RVV CartPole ELF includes C++ runtime/unwind tables and exceeds 1 MiB.
++  // The SRAM is 16 MiB; reserve 2 MiB for ELF preload while keeping the same base.
++  MemAreaLoc preload{.base = ara_cartpole::ram_base, .size = ara_cartpole::preload_size};
++  memutil.RegisterMemoryArea("ram", ara_cartpole::ram_scope, 64 * NR_LANES / 2, &preload);
++  sim.RegisterExtension(&memutil);
++  sim.SetInitialResetDelay(5);
++  sim.SetResetDuration(5);
++  bool exit_app = false;
++  const int rc = sim.ParseCommandArgs(argc, argv, exit_app);
++  if (exit_app) return rc;
++
++  try {
++    static_assert(NR_LANES == 2, "DPI adapter assumes 64-bit SRAM words");
++    std::signal(SIGPIPE, SIG_IGN);
++    ara_cartpole::PipeChannel bridge(sim, tb->rst_ni, tb->dut().exit_o);
++    sim.RegisterExtension(&bridge);
++    sim.RunSimulation();
++    if (bridge.failed()) return 90;
++    const std::uint64_t eoc = bridge.eoc();
++    if (eoc >> 1) return static_cast<int>(eoc >> 1);
++    if (!(eoc & 1) || !sim.WasSimulationSuccessful() || !bridge.complete()) {
++      std::cerr << "MPC_CHANNEL_ERROR: simulation ended before the full exchange and EOC\n";
++      return 91;
++    }
++    return 0;
++  } catch (const std::exception& error) {
++    std::cerr << "MPC_CHANNEL_ERROR: " << error.what() << '\n';
++    return 90;
++  }
++}
+diff --git a/src/ara/platform.cpp b/src/ara/platform.cpp
+new file mode 100644
+index 0000000..631f6d8
+--- /dev/null
++++ b/src/ara/platform.cpp
+@@ -0,0 +1,35 @@
++#include <cstddef>
++#include <cstdint>
++
++extern "C" {
++extern void (*__init_array_start[])();
++extern void (*__init_array_end[])();
++#ifdef RSHARC_ENABLE_UNWIND
++extern char __EH_FRAME_BEGIN__;
++void __register_frame(void*);
++#endif
++}
++
++extern "C" void rsharc_run_constructors() {
++#ifdef RSHARC_ENABLE_UNWIND
++  __register_frame(&__EH_FRAME_BEGIN__);
++#endif
++  for (auto constructor = __init_array_start; constructor != __init_array_end; ++constructor) {
++    (*constructor)();
++  }
++}
++
++extern "C" [[noreturn]] void rsharc_exit(int code) {
++  // Ara's EOC register consumes the raw exit code.
++  constexpr std::uintptr_t eoc = 0xd0000000;
++  asm volatile("fence iorw, iorw" ::: "memory");
++  *reinterpret_cast<volatile std::uint64_t*>(eoc) = static_cast<unsigned int>(code);
++  for (;;) {
++  }
++}
++
++extern "C" [[noreturn]] void rsharc_trap(std::uintptr_t, std::uintptr_t) {
++  rsharc_exit(0x7f);
++}
++
++extern "C" [[noreturn]] void abort() { rsharc_exit(0x70); }
+diff --git a/src/ara/start.S b/src/ara/start.S
+new file mode 100644
+index 0000000..bd5ad67
+--- /dev/null
++++ b/src/ara/start.S
+@@ -0,0 +1,41 @@
++# Bare-metal entry for the CVA6 + Ara simulation platform.
++.section .text.init
++.globl _start
++.type _start, @function
++_start:
++  la sp, __stack_top
++.option push
++.option norelax
++  la gp, __global_pointer$
++.option pop
++
++  la t0, __bss_start
++  la t1, __bss_end
++.Lclear_bss:
++  bgeu t0, t1, .Linit
++  sb zero, 0(t0)
++  addi t0, t0, 1
++  j .Lclear_bss
++.Linit:
++  la t0, trap_entry
++  csrw mtvec, t0
++#ifdef RSHARC_ARA_ENABLE_VECTOR
++  li t0, 0x6200  # FS and VS enabled
++#else
++  li t0, 0x6000  # FS enabled
++#endif
++  csrs mstatus, t0
++  csrwi fcsr, 0
++#ifdef RSHARC_ARA_ENABLE_VECTOR
++  csrwi vstart, 0
++#endif
++
++  call rsharc_run_constructors
++  call main
++  tail rsharc_exit
++
++.align 2
++trap_entry:
++  csrr a0, mcause
++  csrr a1, mepc
++  tail rsharc_trap
+diff --git a/tests/ara_precision/bridge_check.cpp b/tests/ara_precision/bridge_check.cpp
+new file mode 100644
+index 0000000..7aac710
+--- /dev/null
++++ b/tests/ara_precision/bridge_check.cpp
+@@ -0,0 +1,57 @@
++// Exercise the real bridge with simulated SRAM and actual POSIX pipes, without RTL.
++#include "ara_bridge.hpp"
++#include <cassert>
++#include <cstring>
++#include <vector>
++
++static std::vector<std::uint64_t> ram(2048);
++int simutil_get_mem(int i, svBitVecVal* data) {
++    if (i < 0 || static_cast<std::size_t>(i) >= ram.size()) return 0;
++    data[0] = ram[i]; data[1] = ram[i] >> 32; return 1;
++}
++int simutil_set_mem(int i, const svBitVecVal* data) {
++    if (i < 0 || static_cast<std::size_t>(i) >= ram.size()) return 0;
++    ram[i] = std::uint64_t(data[0]) | (std::uint64_t(data[1]) << 32); return 1;
++}
++int main(int argc, char** argv) {
++    const int mode = argc > 1 ? std::atoi(argv[1]) : 1;
++    const bool corrupt = argc > 2;
++    int input[2], output[2]; assert(pipe(input) == 0 && pipe(output) == 0);
++    setenv("MPC_MAILBOX_ADDRESS", "0x80000000", 1);
++    setenv("MPC_REQUEST_FD", std::to_string(input[0]).c_str(), 1);
++    setenv("MPC_RESPONSE_FD", std::to_string(output[1]).c_str(), 1);
++    setenv("MPC_STEPS", "1", 1); setenv("MPC_IO_TIMEOUT_MS", "1000", 1);
++    setenv("MPC_REGION_SCHEMA", "5", 1);
++    setenv("MPC_PRECISION_MODE", std::to_string(mode).c_str(), 1);
++    VerilatorSimCtrl sim; CData reset = 0; QData exit = 0;
++    ara_cartpole::PipeChannel bridge(sim, reset, exit);
++    bridge.OnClock(0); reset = 1;
++    CartpoleStepInput request{};
++    assert(write(input[1], &request, sizeof(request)) == sizeof(request));
++    ram[0] = 1; bridge.OnClock(1); assert(!bridge.failed() && ram[0] == 2);
++    cva6_ara_profile_packet p{};
++    p.schema = 5; p.mode = mode; p.region_count = mode == 2 ? 10 : 0;
++    p.global.available = 1; p.global.cycles = 10000; p.global.instret = mode == 2 ? 5000 : 0;
++    if (mode == 2) {
++        for (int i = 0; i < 6; ++i) { p.event_ids[i] = cva6_profile_event_ids[i]; p.global.events[i] = i+10; }
++        for (int i = 0; i < 10; ++i) {
++            p.regions[i].available = 1; p.regions[i].cycles = 100; p.regions[i].instret = 50; p.calls[i] = 1;
++        }
++        p.regions[7].cycles = 300; p.regions[7].instret = 150;
++    }
++    if (corrupt) p.mode = 99;
++    std::memcpy(reinterpret_cast<char*>(ram.data()) + 4096, &p, sizeof(p));
++    CartpoleMailbox box{};
++    std::memcpy(&box, ram.data(), sizeof(box));
++    box.state = 3; box.output.cycles = p.global.cycles; box.output.instret = p.global.instret;
++    box.reserved[0] = CVA6_REGION_MAGIC; box.reserved[1] = 0x80001000; box.reserved[2] = sizeof(p);
++    std::memcpy(ram.data(), &box, sizeof(box));
++    bridge.OnClock(2);
++    assert(bridge.failed() == corrupt);
++    if (!corrupt) {
++        CartpoleStepOutput response{};
++        assert(read(output[0], &response, sizeof(response)) == sizeof(response));
++        assert(response.cycles == p.global.cycles && response.instret == p.global.instret && bridge.complete());
++    }
++    close(input[0]); close(input[1]); close(output[0]); close(output[1]);
++}
+diff --git a/tests/ara_precision/check_kernels.sh b/tests/ara_precision/check_kernels.sh
+new file mode 100644
+index 0000000..87e2e90
+--- /dev/null
++++ b/tests/ara_precision/check_kernels.sh
+@@ -0,0 +1,31 @@
++#!/usr/bin/env bash
++# Functional equivalence only: Spike cannot validate Ara timing/serialization.
++set -euo pipefail
++root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
++cd "$root"
++prefix="${RISCV_PREFIX:-riscv64-unknown-elf}"
++spike="${SPIKE:-spike}"
++build="$root/build/ara-cartpole-rvv-unroll-precision-detail"
++out="$root/build/ara-precision-check/kernels"
++mkdir -p "$out"
++flags=(-march=rv64gc -mabi=lp64d -mcmodel=medany -O2 -funroll-loops
++       -fno-fast-math -ffp-contract=off -fno-tree-vectorize -mstringop-strategy=scalar
++       -ffunction-sections -fdata-sections)
++includes=(-I"$build/nlopt" -Iexternal/nlopt/src/api -Iexternal/nlopt/src/util -Isrc/cartpole/rvv -Isrc/common)
++profile=(-DRSHARC_ARA_PROFILE=2 -DRSHARC_CVA6_PROFILE_ENABLE=1
++         -DRSHARC_CVA6_REGION_MODE=3 -DRSHARC_CVA6_PROFILE_GROUP=1)
++"$prefix-gcc" "${flags[@]}" "${includes[@]}" -Iexternal/nlopt/src/algs/slsqp \
++  -Dnlopt_slsqp=scalar_nlopt_slsqp -c tests/cartpole_rvv/h12_check.c -o "$out/scalar.o"
++"$prefix-gcc" "${flags[@]}" -march=rv64gcv "${includes[@]}" "${profile[@]}" \
++  -I"$build/nlopt-src/src/algs/slsqp" -DRSHARC_CARTPOLE_RVV=1 -DRSHARC_CARTPOLE_COLBLOCK=1 \
++  -Dnlopt_slsqp=vector_nlopt_slsqp -c tests/cartpole_rvv/h12_check.c -o "$out/vector.o"
++"$prefix-gcc" "${flags[@]}" -march=rv64gcv "${includes[@]}" "${profile[@]}" \
++  -DRSHARC_CARTPOLE_COLBLOCK=1 -c tests/cartpole_rvv/kernel_check.c -o "$out/check.o"
++"$prefix-gcc" "${flags[@]}" "${includes[@]}" "${profile[@]}" \
++  -c tests/ara_precision/profile_totals.c -o "$out/totals.o"
++"$prefix-g++" "${flags[@]}" -march=rv64gcv -DRSHARC_CARTPOLE_RVV=1 \
++  -nostdlib -static -Wl,--gc-sections -Wl,-T,src/baremetal/linker.ld \
++  src/baremetal/start.S src/baremetal/runtime.cpp src/baremetal/heap.cpp \
++  "$out/check.o" "$out/scalar.o" "$out/vector.o" "$out/totals.o" \
++  -o "$out/check.elf" -Wl,--start-group -lm -lc -lgcc -Wl,--end-group
++"$spike" --isa=rv64gcv_zicntr_zvl256b --priv=m -m0x80000000:0x10000000 "$out/check.elf"
+diff --git a/tests/ara_precision/profile_totals.c b/tests/ara_precision/profile_totals.c
+new file mode 100644
+index 0000000..39ea57d
+--- /dev/null
++++ b/tests/ara_precision/profile_totals.c
+@@ -0,0 +1,3 @@
++#include "cva6_profile.h"
++cva6_profile_sample cp_totals[CP_REGION_COUNT];
++uint64_t cp_calls[CP_REGION_COUNT];
+diff --git a/tests/ara_precision/stubs/Vara_tb_verilator__Dpi.h b/tests/ara_precision/stubs/Vara_tb_verilator__Dpi.h
+new file mode 100644
+index 0000000..bd25cc7
+--- /dev/null
++++ b/tests/ara_precision/stubs/Vara_tb_verilator__Dpi.h
+@@ -0,0 +1,8 @@
++#pragma once
++#include <cstdint>
++using svBitVecVal = std::uint32_t;
++using svScope = void*;
++inline svScope svGetScopeFromName(const char*) { static int scope; return &scope; }
++inline svScope svSetScope(svScope scope) { return scope; }
++int simutil_get_mem(int, svBitVecVal*);
++int simutil_set_mem(int, const svBitVecVal*);
+diff --git a/tests/ara_precision/stubs/verilator_sim_ctrl.h b/tests/ara_precision/stubs/verilator_sim_ctrl.h
+new file mode 100644
+index 0000000..ebba7ce
+--- /dev/null
++++ b/tests/ara_precision/stubs/verilator_sim_ctrl.h
+@@ -0,0 +1,9 @@
++#pragma once
++#include <cstdint>
++using CData = std::uint8_t;
++using QData = std::uint64_t;
++struct SimCtrlExtension {
++    virtual ~SimCtrlExtension() = default;
++    virtual void OnClock(unsigned long) {}
++};
++struct VerilatorSimCtrl { void RequestStop(bool) {} };
+diff --git a/tests/ara_precision/test_profiles.py b/tests/ara_precision/test_profiles.py
+new file mode 100644
+index 0000000..eeb16d6
+--- /dev/null
++++ b/tests/ara_precision/test_profiles.py
+@@ -0,0 +1,88 @@
++"""Protocol and workload integrity checks; no timing claims without RTL."""
++import copy
++import json
++from pathlib import Path
++import subprocess
++import sys
++import tempfile
++import unittest
++
++ROOT=Path(__file__).resolve().parents[2]
++sys.path.insert(0,str(ROOT/'scripts'))
++from run_cartpole_ara_rvv import read_profiles
++from compare_ara_precision import compare
++from run_closed_loop import sha, write_json
++
++
++class ProfileTest(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        out=ROOT/'build/ara-precision-check';out.mkdir(parents=True,exist_ok=True)
++        cls.exe=out/'bridge-check'
++        subprocess.run(['g++','-std=c++20','-Wall','-Wextra','-Werror','-DRSHARC_CVA6_PROFILE_GROUP=1',
++                        '-Itests/ara_precision/stubs','-Isrc/ara','-Isrc/cartpole','-Isrc/common',
++                        'tests/ara_precision/bridge_check.cpp','-o',str(cls.exe)],cwd=ROOT,check=True)
++
++    def test_roundtrip_min_and_detail(self):
++        for number,mode in [(1,'min'),(2,'detail')]:
++            r=subprocess.run([self.exe,str(number)],capture_output=True,text=True,check=True)
++            p=read_profiles(r.stderr,mode)[0]
++            self.assertEqual(p['cycles'],10000)
++            self.assertEqual(len(p['regions']),0 if mode=='min' else 10)
++            self.assertEqual(p['instret'],None if mode=='min' else 5000)
++            with self.assertRaises(ValueError):read_profiles(r.stderr,'detail' if mode=='min' else 'min')
++            if mode=='detail':
++                q=copy.deepcopy(p);q['regions']['colblock_update']['calls']=2
++                with self.assertRaises(ValueError):read_profiles('RSHARC_ARA_PROFILE_V1 '+json.dumps(q),'detail')
++                q=copy.deepcopy(p);q['regions']['colblock_accum']['cycles']=1000
++                with self.assertRaises(ValueError):read_profiles('RSHARC_ARA_PROFILE_V1 '+json.dumps(q),'detail')
++
++    def test_bridge_rejects_mismatched_packet(self):
++        for number in [1,2]:
++            r=subprocess.run([self.exe,str(number),'corrupt'],capture_output=True,text=True,check=True)
++            self.assertIn('MPC_CHANNEL_ERROR',r.stderr)
++            self.assertNotIn('RSHARC_ARA_PROFILE_V1',r.stderr)
++
++    def test_comparison_checks_workload_and_hashes(self):
++        # Synthetic captures exercise the same file validation as real results.
++        with tempfile.TemporaryDirectory() as temporary:
++            base=Path(temporary)
++            for number,mode in [(1,'min'),(2,'detail')]:
++                folder=base/mode;folder.mkdir()
++                r=subprocess.run([self.exe,str(number)],capture_output=True,text=True,check=True)
++                profile=read_profiles(r.stderr,mode)[0]
++                profiles=[];rows=[]
++                for k in range(2):
++                    p=copy.deepcopy(profile);p['k']=k
++                    p['cycles']=10000 if mode=='min' else 12000
++                    profiles.append(p)
++                    rows.append(dict(k=k,t_start=k*0.1,t_end=(k+1)*0.1,
++                        x_start=[0.0]*4,x_end=[0.0]*4,u_controller=[0.0],
++                        u_applied_start=[0.0],w_start=[0.0],solver_status=3,
++                        is_feasible=True,cost_available=True,cost=1.0,
++                        heap_peak=0,heap_capacity=1024,cycles=p['cycles'],instret=p['instret'] or 0))
++                (folder/'console.log').write_text(''.join('RSHARC_ARA_PROFILE_V1 '+json.dumps(p)+'\n' for p in profiles))
++                write_json(folder/'counters.json',dict(schema=5,steps=profiles))
++                write_json(folder/'capture.json',dict(schema=1,controller='cartpole',complete=True,steps=rows))
++                (folder/'cartpole.elf').write_bytes(b'test fixture')
++                (folder/'build-manifest.txt').write_text('test fixture\n')
++                write_json(folder/'run.json',dict(status='PASS',profile=mode,steps=2,
++                    variant='unroll',rvv=True,memory64=1,capture_sha256=sha(folder/'capture.json'),
++                    layout=dict(elf_sha256=sha(folder/'cartpole.elf')),
++                    build_manifest_sha256=sha(folder/'build-manifest.txt'),
++                    runner_sha256='same',python_environment={},reference_sha256='same',
++                    control_calendar='fixed',sample_period_s=0.1))
++            report=compare(base/'min',base/'detail',625000000)
++            self.assertAlmostEqual(report['perturbation_percent_total'],20.0)
++            capture=base/'detail/capture.json'
++            data=json.loads(capture.read_text());data['steps'][0]['cost']=2.0
++            write_json(capture,data)
++            with self.assertRaisesRegex(ValueError,'Capture hash mismatch'):
++                compare(base/'min',base/'detail',625000000)
++            run=base/'detail/run.json';data=json.loads(run.read_text())
++            data['capture_sha256']=sha(capture);write_json(run,data)
++            with self.assertRaisesRegex(ValueError,'Different mathematical workload'):
++                compare(base/'min',base/'detail',625000000)
++
++
++if __name__=='__main__':unittest.main()
