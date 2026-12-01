@@ -14,9 +14,9 @@ esac
 RISCV_PREFIX="${RISCV_PREFIX:-/home/jminiesta/Repositorios/R-SHARC-embedded-acc/compiles/toolchains/riscv64-unknown-elf-medany/bin/riscv64-unknown-elf}"
 STEPS="${CARTPOLE_STEPS:-2}"
 case "${1:-rvv}" in
-  rvv|unroll) kind="${1:-rvv}"; default_memory64=1 ;;
+  rvv|unroll|no-unroll|scalar-unroll) kind="${1:-rvv}"; default_memory64=1 ;;
   baseline) kind=baseline; default_memory64=0 ;;
-  *) echo "Uso: $0 [rvv|unroll|baseline]" >&2; exit 1 ;;
+  *) echo "Uso: $0 [rvv|unroll|no-unroll|baseline|scalar-unroll]" >&2; exit 1 ;;
 esac
 MEMORY64="${CARTPOLE_MEMORY64:-$default_memory64}"
 case "$MEMORY64" in
@@ -37,7 +37,11 @@ done
 
 build_variant() {
   local name="$1" unroll="$2" rvv="$3"
-  local build="$ROOT/build/ara-cartpole-$name-$profile_suffix$MEMORY_SUFFIX"
+  local colblock="${CARTPOLE_COLBLOCK:-$rvv}" colblock_suffix=
+  [[ "$colblock" == 0 || "$colblock" == 1 ]] || { echo "CARTPOLE_COLBLOCK debe ser 0 o 1" >&2; exit 1; }
+  [[ "$colblock" == 0 || "$rvv" == 1 ]] || { echo "COLBLOCK requiere RVV" >&2; exit 1; }
+  if [[ "$rvv" == 1 && "$colblock" == 0 ]]; then colblock_suffix=-no-colblock; fi
+  local build="$ROOT/build/ara-cartpole-$name$colblock_suffix-$profile_suffix$MEMORY_SUFFIX"
   local objects="$build/cartpole/$STEPS/obj"
   local out="$build/ara/$STEPS"
   local nlopt="$build/nlopt/libnlopt.a"
@@ -46,6 +50,10 @@ build_variant() {
   local isa=rv64gc vector_start=()
   if [[ "$rvv" == 1 ]]; then
     isa=rv64gcv
+  fi
+  # Even scalar precision runs read vlenb at the common completion boundary.
+  # Enable VS on Ara without introducing vector arithmetic in the scalar ELF.
+  if [[ "$rvv" == 1 || "$PRECISION" != none ]]; then
     vector_start=(-DRSHARC_ARA_ENABLE_VECTOR=1)
   fi
   local memory_objects=()
@@ -58,7 +66,7 @@ build_variant() {
     BUILD_DIR="$build" \
     RISCV_PREFIX="$RISCV_PREFIX" CARTPOLE_STEPS="$STEPS" \
     CARTPOLE_PROFILE_GROUP=A CARTPOLE_PROFILE_REGIONS="$regions" CARTPOLE_ARA_PROFILE="$PRECISION" \
-    CARTPOLE_RVV="$rvv" CARTPOLE_COLBLOCK="$rvv" CARTPOLE_MEMORY64="$MEMORY64" \
+    CARTPOLE_RVV="$rvv" CARTPOLE_COLBLOCK="$colblock" CARTPOLE_MEMORY64="$MEMORY64" \
     CARTPOLE_SLSQP_UNROLL="$unroll" cartpole
 
   mkdir -p "$out/obj"
@@ -138,7 +146,7 @@ PY
 
   {
     printf 'variant=%s\nSLSQP_UNROLL=%s\nsteps=%s\n' "$name" "$unroll" "$STEPS"
-    printf 'CARTPOLE_RVV=%s\nCARTPOLE_COLBLOCK=%s\nCARTPOLE_MEMORY64=%s\n' "$rvv" "$rvv" "$MEMORY64"
+    printf 'CARTPOLE_RVV=%s\nCARTPOLE_COLBLOCK=%s\nCARTPOLE_MEMORY64=%s\n' "$rvv" "$colblock" "$MEMORY64"
     printf 'profile_group=A\nprofile_regions=%s\nregion_schema=%s\nara_profile=%s\n' "$regions" "$schema" "$PRECISION"
     printf 'boundary=%s\n' "$(if [[ "$PRECISION" == none ]]; then echo legacy-fence; else echo ara-34bd3bc-vlenb-fence; fi)"
     printf 'Ara_start=%s\nAra_platform=%s\n' "$ARA_PORT/start.S" "$ARA_PORT/platform.cpp"
@@ -154,8 +162,12 @@ PY
 
 if [[ "$kind" == baseline ]]; then
   build_variant baseline 0 0
+elif [[ "$kind" == scalar-unroll ]]; then
+  build_variant scalar-unroll 1 0
 elif [[ "$kind" == unroll ]]; then
   build_variant rvv-unroll 1 1
+elif [[ "$kind" == no-unroll ]]; then
+  build_variant rvv-no-unroll 0 1
 else
   build_variant rvv-no-unroll 0 1
   build_variant rvv-unroll 1 1

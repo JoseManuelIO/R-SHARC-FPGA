@@ -1,0 +1,974 @@
+# CartPole / Ara: cuatro comparaciones cortas y trayectoria de 20 pasos, 2026-12-01
+# Base Git: a3ef4c6bc61cebbd9a4ce5604e10d5f5dd413a54
+# Mantiene SLSQP_UNROLL=1 y MEMORY64=1; compara escalar, DOT/AXPY RVV y COLBLOCK.
+# min: solo mcycle global; detail: mcycle/minstret global y diez regiones, HPM global [1,2,10,14,15,22].
+# El caso largo mide mcycle por paso de k=0 a k=19; sin HPM ni sondas internas.
+# No incluye el parche acumulado makefile.patch regenerado por separado.
+# SHA256 73f49d8bbfd6909231fb546024998017dbbbb96e1c2fd3ad17ff0ed9e1b19938  Makefile
+# SHA256 8002c0e40e63863f8a582edb7f268b9189a4a04d75804da8bfa01a92f3549520  scripts/build_cartpole_ara_rvv.sh
+# SHA256 2cbc87813736f18085f3b2d52f1b9712a8c59ba8561196d64579b71fe5fc3e59  scripts/compare_ara_precision.py
+# SHA256 30d526bb6c27c1bfc0c60edbf977b59dce7e0abb80f528817e2dea910b576a96  scripts/run_cartpole_ara_rvv.py
+# SHA256 c77ef8f168ef375393b7768384088d22f31a45242701b28b7204645c1974a55e  scripts/run_cartpole_ara_study.py
+# SHA256 42efa3b3cf7de4b79bdb331f62617f4581329b38f9a3ef916f2f38076c0f891e  scripts/compare_ara_study.py
+# SHA256 bc8f639b84d51f39c58b70837716fa5d9f8d3f881ec02bf059599079b41cdce8  scripts/ara_study_cases.json
+# SHA256 1d447d27ddbae863173b22a53d81bfc5f0efa3b5a93f4878cb6401a67a229647  scripts/patches/README_ARA_PRECISION.md
+# SHA256 3976b2beda533d61f2fdbb7e3baa4202cbb8f7e8956870c7274496c6a8bb617b  scripts/patches/README_ARA_STUDY.md
+# SHA256 bb0075bb46c7ff3ddfdb8483d37f31618ca9c0fcce09069b42caefd8b79e2ff6  tests/ara_precision/test_study.py
+# SHA256 8e44dc6880cabedd8f95c96b050c7a07efde7212abc96499f8b89165852f3d06  tests/ara_precision/scalar_boundary.c
+# SHA256 5b8358dcd99555f2aba2322cd30bb6ff380e2cd5a1c2a01efc09c12dae7b6550  tests/ara_precision/check_scalar_boundary.sh
+
+diff --git a/Makefile b/Makefile
+index e611b38..bd98e5b 100644
+--- a/Makefile
++++ b/Makefile
+@@ -60,8 +60,13 @@ $(error CARTPOLE_ARA_PROFILE debe ser none, min o detail)
+ endif
+ ARA_PROFILE_ID := $(if $(filter min,$(CARTPOLE_ARA_PROFILE)),1,$(if $(filter detail,$(CARTPOLE_ARA_PROFILE)),2,0))
+ ifneq ($(CARTPOLE_ARA_PROFILE),none)
+-ifneq ($(PROFILE):$(CARTPOLE_RVV),verilator:1)
+-$(error El profiling preciso requiere PROFILE=verilator CARTPOLE_RVV=1 y el runner Ara)
++ifneq ($(PROFILE),verilator)
++$(error El profiling preciso requiere PROFILE=verilator y el runner Ara)
++endif
++ifeq ($(CARTPOLE_ARA_PROFILE),detail)
++ifneq ($(CARTPOLE_RVV):$(CARTPOLE_COLBLOCK),1:1)
++$(error El perfil Ara detail requiere RVV y COLBLOCK; min admite tambien escalar y DOT/AXPY)
++endif
+ endif
+ ifneq ($(CARTPOLE_PROFILE_REGIONS),$(if $(filter min,$(CARTPOLE_ARA_PROFILE)),off,rvv))
+ $(error El perfil Ara min requiere regiones off; detail requiere regiones rvv)
+@@ -223,6 +228,7 @@ help:
+ 	  '          CARTPOLE_SLSQP_UNROLL=0|1 controla desenrollamiento solo en SLSQP (defecto 1).' \
+ 	  '          CARTPOLE_PROFILE_REGIONS=rvv mide ciclos/instrucciones por ruta de H12 en Ara, con o sin RVV.' \
+ 	  '          CARTPOLE_ARA_PROFILE=min|detail compara sondas en Ara; ver scripts/patches/README_ARA_PRECISION.md.' \
++	  '.venv/bin/python scripts/run_cartpole_ara_study.py --suite all   Cuatro pruebas cortas y una de 20 pasos en Ara.' \
+ 	  'make check-cartpole-rvv            Validar kernels y H12 en Spike RVV (VLEN=256).' \
+ 	  'make check-cartpole-memory64       Validar memoria en host y Spike RV64GC.' \
+ 	  'make clean                        Borrar el BUILD_DIR seleccionado.' \
+diff --git a/scripts/build_cartpole_ara_rvv.sh b/scripts/build_cartpole_ara_rvv.sh
+index a0c9b5d..c55e800 100755
+--- a/scripts/build_cartpole_ara_rvv.sh
++++ b/scripts/build_cartpole_ara_rvv.sh
+@@ -14,9 +14,9 @@ esac
+ RISCV_PREFIX="${RISCV_PREFIX:-/home/jminiesta/Repositorios/R-SHARC-embedded-acc/compiles/toolchains/riscv64-unknown-elf-medany/bin/riscv64-unknown-elf}"
+ STEPS="${CARTPOLE_STEPS:-2}"
+ case "${1:-rvv}" in
+-  rvv|unroll) kind="${1:-rvv}"; default_memory64=1 ;;
++  rvv|unroll|no-unroll|scalar-unroll) kind="${1:-rvv}"; default_memory64=1 ;;
+   baseline) kind=baseline; default_memory64=0 ;;
+-  *) echo "Uso: $0 [rvv|unroll|baseline]" >&2; exit 1 ;;
++  *) echo "Uso: $0 [rvv|unroll|no-unroll|baseline|scalar-unroll]" >&2; exit 1 ;;
+ esac
+ MEMORY64="${CARTPOLE_MEMORY64:-$default_memory64}"
+ case "$MEMORY64" in
+@@ -37,7 +37,11 @@ done
+ 
+ build_variant() {
+   local name="$1" unroll="$2" rvv="$3"
+-  local build="$ROOT/build/ara-cartpole-$name-$profile_suffix$MEMORY_SUFFIX"
++  local colblock="${CARTPOLE_COLBLOCK:-$rvv}" colblock_suffix=
++  [[ "$colblock" == 0 || "$colblock" == 1 ]] || { echo "CARTPOLE_COLBLOCK debe ser 0 o 1" >&2; exit 1; }
++  [[ "$colblock" == 0 || "$rvv" == 1 ]] || { echo "COLBLOCK requiere RVV" >&2; exit 1; }
++  if [[ "$rvv" == 1 && "$colblock" == 0 ]]; then colblock_suffix=-no-colblock; fi
++  local build="$ROOT/build/ara-cartpole-$name$colblock_suffix-$profile_suffix$MEMORY_SUFFIX"
+   local objects="$build/cartpole/$STEPS/obj"
+   local out="$build/ara/$STEPS"
+   local nlopt="$build/nlopt/libnlopt.a"
+@@ -46,6 +50,10 @@ build_variant() {
+   local isa=rv64gc vector_start=()
+   if [[ "$rvv" == 1 ]]; then
+     isa=rv64gcv
++  fi
++  # Even scalar precision runs read vlenb at the common completion boundary.
++  # Enable VS on Ara without introducing vector arithmetic in the scalar ELF.
++  if [[ "$rvv" == 1 || "$PRECISION" != none ]]; then
+     vector_start=(-DRSHARC_ARA_ENABLE_VECTOR=1)
+   fi
+   local memory_objects=()
+@@ -58,7 +66,7 @@ build_variant() {
+     BUILD_DIR="$build" \
+     RISCV_PREFIX="$RISCV_PREFIX" CARTPOLE_STEPS="$STEPS" \
+     CARTPOLE_PROFILE_GROUP=A CARTPOLE_PROFILE_REGIONS="$regions" CARTPOLE_ARA_PROFILE="$PRECISION" \
+-    CARTPOLE_RVV="$rvv" CARTPOLE_COLBLOCK="$rvv" CARTPOLE_MEMORY64="$MEMORY64" \
++    CARTPOLE_RVV="$rvv" CARTPOLE_COLBLOCK="$colblock" CARTPOLE_MEMORY64="$MEMORY64" \
+     CARTPOLE_SLSQP_UNROLL="$unroll" cartpole
+ 
+   mkdir -p "$out/obj"
+@@ -138,7 +146,7 @@ PY
+ 
+   {
+     printf 'variant=%s\nSLSQP_UNROLL=%s\nsteps=%s\n' "$name" "$unroll" "$STEPS"
+-    printf 'CARTPOLE_RVV=%s\nCARTPOLE_COLBLOCK=%s\nCARTPOLE_MEMORY64=%s\n' "$rvv" "$rvv" "$MEMORY64"
++    printf 'CARTPOLE_RVV=%s\nCARTPOLE_COLBLOCK=%s\nCARTPOLE_MEMORY64=%s\n' "$rvv" "$colblock" "$MEMORY64"
+     printf 'profile_group=A\nprofile_regions=%s\nregion_schema=%s\nara_profile=%s\n' "$regions" "$schema" "$PRECISION"
+     printf 'boundary=%s\n' "$(if [[ "$PRECISION" == none ]]; then echo legacy-fence; else echo ara-34bd3bc-vlenb-fence; fi)"
+     printf 'Ara_start=%s\nAra_platform=%s\n' "$ARA_PORT/start.S" "$ARA_PORT/platform.cpp"
+@@ -154,8 +162,12 @@ PY
+ 
+ if [[ "$kind" == baseline ]]; then
+   build_variant baseline 0 0
++elif [[ "$kind" == scalar-unroll ]]; then
++  build_variant scalar-unroll 1 0
+ elif [[ "$kind" == unroll ]]; then
+   build_variant rvv-unroll 1 1
++elif [[ "$kind" == no-unroll ]]; then
++  build_variant rvv-no-unroll 0 1
+ else
+   build_variant rvv-no-unroll 0 1
+   build_variant rvv-unroll 1 1
+diff --git a/scripts/compare_ara_precision.py b/scripts/compare_ara_precision.py
+index f272de5..9ce53a1 100644
+--- a/scripts/compare_ara_precision.py
++++ b/scripts/compare_ara_precision.py
+@@ -8,28 +8,45 @@ from pathlib import Path
+ from run_closed_loop import comparison_cartpole, decode_cartpole, require, sha, write_json
+ from run_cartpole_ara_rvv import read_profiles
+ 
++
++def load_run(folder, steps=None):
++    """Read a completed, preserved precision run and validate its evidence."""
++    run = json.loads((folder / "run.json").read_text())
++    require(run["status"] == "PASS" and run["profile"] in ("min", "detail"), "Expected completed precision run")
++    require(steps is None or run["steps"] == steps, "Unexpected step count")
++    require("clock_hz" not in run, "Latency feedback changes the workload; use fixed calendar")
++    require(sha(folder / "capture.json") == run["capture_sha256"], "Capture hash mismatch")
++    require(sha(folder / "cartpole.elf") == run["layout"]["elf_sha256"], "ELF hash mismatch")
++    require(sha(folder / "build-manifest.txt") == run["build_manifest_sha256"], "Build manifest hash mismatch")
++    rows = decode_cartpole(folder / "capture.json", run["steps"])
++    profiles = read_profiles((folder / "console.log").read_text(), run["profile"])
++    saved = json.loads((folder / "counters.json").read_text())
++    require(saved["schema"] == 5 and len(profiles) == len(rows) and profiles == saved["steps"], "Counter/log mismatch")
++    for p, r in zip(profiles, rows, strict=True):
++        require(p["cycles"] == r["cycles"] > 0, "Cycle mismatch")
++        require((r["instret"] == 0 and p["instret"] is None) if run["profile"] == "min"
++                else r["instret"] == p["instret"] > 0, "Instruction counter mismatch")
++    return run, rows
++
++
++def same_environment(entries):
++    for key in ("runner_sha256", "python_environment", "reference_sha256", "control_calendar", "sample_period_s"):
++        require(all(r[0][key] == entries[0][0][key] for r in entries), f"Different {key}")
++
++
+ def compare(minimum, detailed, clock_hz):
+     require(clock_hz > 0, "Clock must be positive")
+     entries = []
+     for folder, mode in ((minimum, "min"), (detailed, "detail")):
+-        run = json.loads((folder / "run.json").read_text())
+-        require(run["status"] == "PASS" and run["profile"] == mode and run["steps"] == 2,
++        run, rows = load_run(folder, 2)
++        require(run["profile"] == mode,
+                 f"Expected completed two-step {mode} run")
+-        require(run["variant"] == "unroll" and run["rvv"] and run["memory64"] == 1,
++        require(run["variant"] == "unroll" and run["rvv"] and run["memory64"] == 1
++                and run.get("colblock", 1) == 1 and run.get("slsqp_unroll", 1) == 1,
+                 "Both runs must use RVV, COLBLOCK, unrolling and memory64")
+-        require("clock_hz" not in run, "Latency feedback changes the workload; use fixed calendar")
+-        require(sha(folder / "capture.json") == run["capture_sha256"], "Capture hash mismatch")
+-        require(sha(folder / "cartpole.elf") == run["layout"]["elf_sha256"], "ELF hash mismatch")
+-        require(sha(folder / "build-manifest.txt") == run["build_manifest_sha256"], "Build manifest hash mismatch")
+-        rows = decode_cartpole(folder / "capture.json", 2)
+-        profiles = read_profiles((folder / "console.log").read_text(), mode)
+-        saved = json.loads((folder / "counters.json").read_text())
+-        require(len(profiles) == 2 and profiles == saved["steps"], "Counter/log mismatch")
+-        require(all(p["cycles"] == r["cycles"] for p, r in zip(profiles, rows, strict=True)), "Cycle mismatch")
+         entries.append((run, rows))
+     a, b = entries
+-    for key in ("runner_sha256", "python_environment", "reference_sha256", "control_calendar", "sample_period_s"):
+-        require(a[0][key] == b[0][key], f"Different {key}")
++    same_environment(entries)
+     math = comparison_cartpole(a[1], b[1])
+     require(math["all_available_math_fields_exact"],
+             f"Different mathematical workload: {math['first_exact_differences']}")
+diff --git a/scripts/run_cartpole_ara_rvv.py b/scripts/run_cartpole_ara_rvv.py
+index 07e0492..a15fb9a 100644
+--- a/scripts/run_cartpole_ara_rvv.py
++++ b/scripts/run_cartpole_ara_rvv.py
+@@ -14,7 +14,7 @@ import time
+ from types import SimpleNamespace
+ 
+ sys.dont_write_bytecode = True
+-from run_closed_loop import (decode_cartpole, execute_pair, python_environment,
++from run_closed_loop import (checked_capture, decode_cartpole, execute_pair, python_environment,
+                              require, sha, write_json)
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+@@ -31,7 +31,7 @@ DETAIL_REGIONS = REGIONS + ("colblock_accum", "colblock_update")
+ PROFILE_PREFIX = "RSHARC_ARA_PROFILE_V1 "
+ 
+ 
+-def load_reference(archive):
++def load_reference(archive, steps=REFERENCE_STEPS, reference=None):
+     manifest = json.loads((archive / "manifest.json").read_text())
+     path = archive / "referencias/F2-x86/capture.json"
+     require(sha(path) == manifest["archivos_sha256"][str(path.relative_to(archive))],
+@@ -40,7 +40,26 @@ def load_reference(archive):
+         reference_source = archive / "planta" / Path(src).name
+         require(sha(ROOT / src) == sha(reference_source),
+                 f"Plant source differs from x86 reference: {src}")
+-    return path, decode_cartpole(path, REFERENCE_STEPS), manifest["cartpole"]["umbrales"]
++    rules = manifest["cartpole"]["umbrales"]
++    archived = decode_cartpole(path, REFERENCE_STEPS)
++    if reference is not None:
++        rows = checked_capture(reference, steps, "cartpole")
++        require(compare_rows(rows[:REFERENCE_STEPS], archived, rules)["status"] == "PASS",
++                "Extended reference disagrees with the archived first two steps")
++        return reference.resolve(), rows, rules
++    require(steps == REFERENCE_STEPS, "More than two fixed-calendar steps require --reference from a current x86 run")
++    return path, archived, rules
++
++
++def variant_settings(variant, colblock=None):
++    rvv = variant not in ("baseline", "scalar-unroll")
++    unroll = variant in ("unroll", "scalar-unroll")
++    colblock = int(rvv) if colblock is None else colblock
++    require(colblock in (0, 1) and (not colblock or rvv), "COLBLOCK requires RVV")
++    name = f"rvv-{variant}" if rvv else variant
++    if rvv and not colblock:
++        name += "-no-colblock"
++    return rvv, int(unroll), colblock, name
+ 
+ 
+ def compare_rows(rows, reference, rules):
+@@ -68,14 +87,13 @@ def compare_rows(rows, reference, rules):
+                 limits=rules["max_abs"], exact_fields=rules["identicos"], failures=failures)
+ 
+ 
+-def check_elf(elf, prefix, variant, memory64, steps, profile="none"):
++def check_elf(elf, prefix, variant, memory64, steps, profile="none", colblock=None):
+     record = (elf.parent / "build-manifest.txt").read_text()
+-    unroll = int(variant == "unroll")
+-    rvv = variant != "baseline"
++    rvv, unroll, colblock, _ = variant_settings(variant, colblock)
+     build_variant = f"rvv-{variant}" if rvv else variant
+     settings = dict(line.split("=", 1) for line in record.splitlines() if "=" in line)
+     required = dict(variant=build_variant, SLSQP_UNROLL=str(unroll), steps=str(steps),
+-                    CARTPOLE_RVV=str(int(rvv)), CARTPOLE_COLBLOCK=str(int(rvv)),
++                    CARTPOLE_RVV=str(int(rvv)), CARTPOLE_COLBLOCK=str(colblock),
+                     CARTPOLE_MEMORY64=str(memory64), profile_regions="off" if profile == "min" else "rvv",
+                     region_schema=str(SCHEMA if profile == "none" else 5), profile_group="A")
+     if profile != "none":
+@@ -219,24 +237,23 @@ def run(args):
+     require(args.timeout > 0 and 0 <= args.max_cycles <= 2**31 - 1, "Invalid simulation limits")
+     require(1 <= args.steps <= 64, "Steps must be between 1 and 64")
+     delayed = args.clock_hz is not None
+-    require(args.profile == "none" or (not delayed and args.steps == 2 and args.variant == "unroll"),
+-            "Precision comparison uses two fixed-calendar steps of the unrolled RVV variant")
++    rvv, unroll, colblock, build_variant = variant_settings(args.variant, args.colblock)
++    require(args.profile == "none" or not delayed,
++            "Precision studies use fixed calendar; clock conversion belongs to the report")
++    require(args.profile != "detail" or (args.variant == "unroll" and colblock == 1 and args.steps == 2),
++            "Detailed precision profiling uses two steps with unrolled RVV and COLBLOCK")
+     if delayed:
+         require(args.clock_hz > 0, "Invalid target clock frequency")
+-    else:
+-        require(args.steps == REFERENCE_STEPS, "Only the two-step fixed-calendar reference is available")
+-    rvv = args.variant != "baseline"
+     memory64 = int(rvv) if args.memory64 is None else args.memory64
+-    build_variant = f"rvv-{args.variant}" if rvv else args.variant
+     suffix = "" if memory64 else "-no-memory64"
+     require(args.profile == "none" or memory64 == 1, "Precision comparison requires memory64=1")
+     profile_suffix = "profiled" if args.profile == "none" else f"precision-{args.profile}"
+     build = ROOT / "build" / f"ara-cartpole-{build_variant}-{profile_suffix}{suffix}"
+     elf = build / "ara" / str(args.steps) / "cartpole.elf"
+-    layout = check_elf(elf, args.riscv_prefix, args.variant, memory64, args.steps, args.profile)
++    layout = check_elf(elf, args.riscv_prefix, args.variant, memory64, args.steps, args.profile, colblock)
+     runner = check_runner(args.ara_root.resolve(), args.profile)
+     if not delayed:
+-        ref_path, reference, rules = load_reference(args.archive)
++        ref_path, reference, rules = load_reference(args.archive, args.steps, args.reference)
+     config = json.loads((ROOT / "src/cartpole/config.json").read_text())
+     period = Fraction(str(config["system_parameters"]["sample_time"]))
+     require(period > 0, "Invalid sample period")
+@@ -257,7 +274,8 @@ def run(args):
+                 f"Ara did not report the expected preload range: {completed.stdout}{completed.stderr}")
+         if not delayed:
+             require(compare_rows(reference, reference, rules)["status"] == "PASS", "Invalid reference rules")
+-        print(json.dumps(dict(status="READY", variant=args.variant, rvv=rvv, memory64=memory64, profile=args.profile, layout=layout,
++        print(json.dumps(dict(status="READY", variant=args.variant, rvv=rvv, colblock=colblock, slsqp_unroll=unroll,
++                              memory64=memory64, profile=args.profile, layout=layout,
+                               steps=args.steps, clock_hz=args.clock_hz, sample_period_s=float(period),
+                               command=command, reference=None if delayed else str(ref_path),
+                               python_environment=deps), indent=2))
+@@ -267,7 +285,8 @@ def run(args):
+     out = args.out.resolve()
+     plant_command = [sys.executable, "-B", str(ROOT / "scripts/run_closed_loop.py"),
+                      "plant", "--controller", "cartpole", "--steps", str(args.steps), "--out", str(out)]
+-    manifest = dict(status="RUNNING", variant=args.variant, rvv=rvv, memory64=memory64, profile=args.profile,
++    manifest = dict(status="RUNNING", variant=args.variant, rvv=rvv, colblock=colblock, slsqp_unroll=unroll,
++                    memory64=memory64, profile=args.profile,
+                     mode="ara-verilator", steps=args.steps, max_cycles=args.max_cycles,
+                     command=command, plant_command=plant_command, layout=layout,
+                     runner_sha256=sha(runner), timeout_seconds=args.timeout,
+@@ -315,6 +334,8 @@ def run(args):
+                     row["heap_capacity"] == layout["heap_capacity"], "Counter or heap mismatch")
+         save_profiles(out, profiles)
+         manifest.update(execution_status="PASS", captured_steps=len(profiles), capture_sha256=sha(capture))
++        manifest.update(solver_error_steps=[r["k"] for r in rows if r["solver_status"] < 0],
++                        infeasible_steps=[r["k"] for r in rows if not r["is_feasible"]])
+         if delayed:
+             write_json(out / "delay-summary.json", delay_summary(rows, args.clock_hz, period))
+         else:
+@@ -336,7 +357,8 @@ def run(args):
+ 
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+-    parser.add_argument("--variant", required=True, choices=("baseline", "no-unroll", "unroll"))
++    parser.add_argument("--variant", required=True, choices=("baseline", "scalar-unroll", "no-unroll", "unroll"))
++    parser.add_argument("--colblock", type=int, choices=(0, 1), help="default: enabled only for RVV")
+     parser.add_argument("--profile", choices=("none", "min", "detail"), default="none")
+     parser.add_argument("--memory64", type=int, choices=(0, 1), help="default: 0 for baseline, 1 for RVV")
+     parser.add_argument("--out", type=Path)
+@@ -348,6 +370,7 @@ def main():
+     parser.add_argument("--max-cycles", type=int, default=1000000000, help="Verilator cycle cap; 0 disables it")
+     parser.add_argument("--ara-root", type=Path, default=ROOT.parent / "ara-34bd3bc")
+     parser.add_argument("--archive", type=Path, default=Path.home() / "plans/Implementacion_Ara_T01")
++    parser.add_argument("--reference", type=Path, help="current x86 capture, required for fixed-calendar runs longer than two steps")
+     parser.add_argument("--riscv-prefix", default=os.environ.get("RISCV_PREFIX", str(
+         ROOT.parent / "R-SHARC-embedded-acc/compiles/toolchains/riscv64-unknown-elf-medany/bin/riscv64-unknown-elf")))
+     try:
+diff --git a/scripts/run_cartpole_ara_study.py b/scripts/run_cartpole_ara_study.py
+new file mode 100644
+index 0000000..78df011
+--- /dev/null
++++ b/scripts/run_cartpole_ara_study.py
+@@ -0,0 +1,159 @@
++#!/usr/bin/env python3
++"""Prepare/run the four two-step comparisons and the optimized 20-step case."""
++import argparse
++import json
++import os
++from pathlib import Path
++import subprocess
++import sys
++import time
++
++from run_cartpole_ara_rvv import ROOT, check_elf, load_reference, variant_settings
++from run_closed_loop import checked_capture, require, sha, write_json
++
++
++def study_cases(suite):
++    cases = []
++    if suite in ("short", "all"):
++        cases = [dict(name="rvv-min", variant="unroll", colblock=1, profile="min", steps=2),
++                 dict(name="rvv-detail", variant="unroll", colblock=1, profile="detail", steps=2),
++                 dict(name="scalar-min", variant="scalar-unroll", colblock=0, profile="min", steps=2),
++                 dict(name="rvv-no-colblock-min", variant="unroll", colblock=0, profile="min", steps=2)]
++    if suite in ("long", "all"):
++        selection = json.loads((ROOT / "scripts/ara_study_cases.json").read_text())
++        require(selection["schema"] == 1 and 2 < selection["long_steps"] <= 64
++                and selection["long_steps"] > selection["historical_target_k"], "Invalid long case selection")
++        cases.append(dict(name="rvv-long-min", variant="unroll", colblock=1,
++                          profile="min", steps=selection["long_steps"]))
++    return cases
++
++
++def execute(command, log, env=None):
++    print("LOG=" + str(log), flush=True)
++    with log.open("w") as output:
++        subprocess.run(list(map(str, command)), cwd=ROOT, env=env, stdout=output,
++                       stderr=subprocess.STDOUT, check=True)
++
++
++def prepare_reference(args, out, steps):
++    build = ROOT / "build" / f"ara-study-reference-{steps}"
++    reference = out / "reference"
++    command = ["make", "PROFILE=x86", f"BUILD_DIR={build}", f"CARTPOLE_STEPS={steps}",
++               "CARTPOLE_RVV=0", "CARTPOLE_COLBLOCK=0", "CARTPOLE_MEMORY64=0",
++               "CARTPOLE_SLSQP_UNROLL=1", "CARTPOLE_ARA_PROFILE=none", "CARTPOLE_PROFILE_REGIONS=off",
++               "CARTPOLE_PROFILE_GROUP=A", "cartpole"]
++    execute(command, out / "build-reference.log")
++    execute([sys.executable, "-B", ROOT / "scripts/run_closed_loop.py", "run", "--controller", "cartpole",
++             "--mode", "x86", "--steps", steps, "--elf", build / f"cartpole/{steps}/cartpole.elf",
++             "--out", reference, "--timeout", "1800"], out / "reference.log")
++    capture = reference / "capture.json"
++    checked_capture(capture, steps, "cartpole")
++    # Bind the extended reference to the archived plant and the original two-step result.
++    load_reference(args.archive, steps, capture)
++    return capture
++
++
++def run(args):
++    require(args.clock_hz > 0 and args.short_timeout > 0 and args.long_timeout > 0, "Invalid clock/timeout")
++    cases = study_cases(args.suite)
++    out = args.out.resolve()
++    require(out.is_relative_to(ROOT / "build"), "Study output must be inside this repository's build/")
++    out.mkdir(parents=True, exist_ok=False)
++    env = os.environ.copy()
++    env.update(RISCV_PREFIX=args.riscv_prefix, ARA_ROOT=str(args.ara_root.resolve()))
++    manifest = dict(schema=1, status="PREPARING", suite=args.suite, clock_hz_report_only=args.clock_hz,
++                    short_timeout_seconds=args.short_timeout, long_timeout_seconds=args.long_timeout,
++                    cases=cases, historical_selection=json.loads((ROOT / "scripts/ara_study_cases.json").read_text()),
++                    note="Fixed calendar, no delay feedback. Software-only comparison on the same Ara model.")
++    path = out / "study.json"
++    write_json(path, manifest)
++    print("STUDY_DIR=" + str(out), flush=True)
++    started = time.monotonic()
++    try:
++        # Validate dependencies/archive before spending time compiling or simulating.
++        load_reference(args.archive)
++        if not args.prepare_only:
++            execute(["bash", ROOT / "scripts/build_cartpole_ara_runner.sh"], out / "build-runner.log", env)
++        for case in cases:
++            build_env = env | dict(CARTPOLE_ARA_PROFILE=case["profile"], CARTPOLE_MEMORY64="1",
++                                   CARTPOLE_COLBLOCK=str(case["colblock"]), CARTPOLE_STEPS=str(case["steps"]))
++            execute(["bash", ROOT / "scripts/build_cartpole_ara_rvv.sh", case["variant"]],
++                    out / f"build-{case['name']}.log", build_env)
++            _, _, _, name = variant_settings(case["variant"], case["colblock"])
++            elf = ROOT / "build" / f"ara-cartpole-{name}-precision-{case['profile']}" / f"ara/{case['steps']}/cartpole.elf"
++            case["elf"] = str(elf)
++            case["layout"] = check_elf(elf, args.riscv_prefix, case["variant"], 1, case["steps"],
++                                       case["profile"], case["colblock"])
++        reference = None
++        if args.suite in ("long", "all"):
++            reference = prepare_reference(args, out, cases[-1]["steps"])
++            manifest.update(extended_reference=str(reference), extended_reference_sha256=sha(reference))
++        commands = []
++        for case in cases:
++            long = case["steps"] > 2
++            command = [sys.executable, "-B", ROOT / "scripts/run_cartpole_ara_rvv.py",
++                       "--variant", case["variant"], "--colblock", case["colblock"],
++                       "--memory64", 1, "--profile", case["profile"], "--steps", case["steps"],
++                       "--ara-root", args.ara_root.resolve(), "--archive", args.archive.resolve(),
++                       "--riscv-prefix", args.riscv_prefix, "--timeout", args.long_timeout if long else args.short_timeout,
++                       "--max-cycles", 0 if long else 1000000000, "--discard-instruction-trace",
++                       "--out", out / case["name"]]
++            if long:
++                command += ["--reference", reference]
++            command = list(map(str, command))
++            case["command"] = command
++            commands.append(command)
++        write_json(path, manifest)
++        if args.prepare_only:
++            manifest["status"] = "PREPARED"
++            print("PREPARED: ELFs and reference checked; no RTL simulation launched", flush=True)
++            return
++        # Check all cases before starting the first potentially expensive RTL run.
++        for case, command in zip(cases, commands, strict=True):
++            execute(command + ["--preflight"], out / f"preflight-{case['name']}.json", env)
++        manifest["status"] = "RUNNING"
++        for case, command in zip(cases, commands, strict=True):
++            case["status"] = "RUNNING"; write_json(path, manifest)
++            print("CASE=" + case["name"], flush=True)
++            execute(command, out / f"run-{case['name']}.log", env)
++            case["status"] = "PASS"; write_json(path, manifest)
++            # Preserve the short conclusions before starting the longer RTL run.
++            report_suite = "short" if case["name"] == "rvv-no-colblock-min" else "long" if case["steps"] > 2 else None
++            if report_suite:
++                execute([sys.executable, "-B", ROOT / "scripts/compare_ara_study.py", out,
++                         "--suite", report_suite, "--clock-hz", args.clock_hz,
++                         "--out", out / f"summary-{report_suite}"], out / f"summary-{report_suite}.log", env)
++                manifest[f"{report_suite}_status"] = "PASS"; write_json(path, manifest)
++        manifest["status"] = "PASS"
++        print("PASS " + str(out), flush=True)
++    except BaseException as error:
++        manifest.update(status="FAIL", error=str(error))
++        for case in cases:
++            if case.get("status") == "RUNNING":
++                case["status"] = "FAIL"
++        raise
++    finally:
++        manifest["host_seconds"] = time.monotonic() - started
++        write_json(path, manifest)
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--suite", choices=("short", "long", "all"), default="all")
++    parser.add_argument("--prepare-only", action="store_true", help="build/check ELFs and x86 reference, without RTL runner or simulations")
++    parser.add_argument("--out", type=Path, default=ROOT / "build/ara-study" / time.strftime("%Y%m%d-%H%M%S"))
++    parser.add_argument("--archive", type=Path, default=Path(os.environ.get("ARA_REFERENCE_ARCHIVE", str(Path.home()/"plans/Implementacion_Ara_T01"))))
++    parser.add_argument("--ara-root", type=Path, default=Path(os.environ.get("ARA_ROOT", str(ROOT.parent/"ara-34bd3bc"))))
++    parser.add_argument("--riscv-prefix", default=os.environ.get("RISCV_PREFIX", str(ROOT.parent/"R-SHARC-embedded-acc/compiles/toolchains/riscv64-unknown-elf-medany/bin/riscv64-unknown-elf")))
++    parser.add_argument("--clock-hz", type=int, default=625000000, help="time conversion in summary only")
++    parser.add_argument("--short-timeout", type=int, default=28800, help="wall limit per short run, seconds")
++    parser.add_argument("--long-timeout", type=int, default=129600, help="wall limit for long run, seconds (36 hours)")
++    args = parser.parse_args()
++    try:
++        run(args)
++    except (OSError, ValueError, subprocess.CalledProcessError) as error:
++        parser.exit(1, f"ARA_STUDY_ERROR: {error}\n")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/compare_ara_study.py b/scripts/compare_ara_study.py
+new file mode 100644
+index 0000000..ec52015
+--- /dev/null
++++ b/scripts/compare_ara_study.py
+@@ -0,0 +1,83 @@
++#!/usr/bin/env python3
++"""Summarize matched Ara software variants and the longer fixed-calendar run."""
++import argparse
++import csv
++import json
++from pathlib import Path
++
++from compare_ara_precision import compare, load_run, same_environment
++from run_closed_loop import comparison_cartpole, require, write_json
++
++
++def compare_variants(scalar, dot_axpy, full, clock_hz):
++    require(clock_hz > 0, "Clock must be positive")
++    entries = [load_run(folder, 2) for folder in (scalar, dot_axpy, full)]
++    for (run, _), (variant, rvv, colblock) in zip(entries,
++            (("scalar-unroll", False, 0), ("unroll", True, 0), ("unroll", True, 1)), strict=True):
++        require(run["profile"] == "min" and run["variant"] == variant and run["rvv"] == rvv
++                and run["colblock"] == colblock and run["slsqp_unroll"] == 1 and run["memory64"] == 1,
++                "Ablation requires scalar / DOT-AXPY / full RVV, all unrolled, memory64, minimal probes")
++    same_environment(entries)
++    for _, rows in entries[1:]:
++        require(comparison_cartpole(rows, entries[0][1])["all_available_math_fields_exact"],
++                "Different mathematical workload across variants; inspect captures before attributing speedup")
++    results = []
++    for k in range(2):
++        a, b, c = (entry[1][k]["cycles"] for entry in entries)
++        results.append(dict(k=k, scalar_cycles=a, dot_axpy_cycles=b, full_cycles=c,
++                            dot_axpy_reduction_percent=100*(1-b/a),
++                            colblock_additional_reduction_percent=100*(1-c/b),
++                            full_speedup_vs_scalar=a/c, full_time_ms=1000*c/clock_hz))
++    a, b, c = (sum(row["cycles"] for row in rows) for _, rows in entries)
++    return dict(status="PASS", math_exact_between_runs=True, clock_hz=clock_hz, steps=results,
++                scalar_cycles_total=a, dot_axpy_cycles_total=b, full_cycles_total=c,
++                dot_axpy_reduction_percent=100*(1-b/a),
++                colblock_additional_reduction_percent=100*(1-c/b), full_speedup_vs_scalar=a/c,
++                note="Same Ara hardware, unrolling, memory64 and minimal boundary. Effects are conditional on this configuration; do not add reduction percentages.")
++
++
++def summarize_long(folder, clock_hz):
++    require(clock_hz > 0, "Clock must be positive")
++    run, rows = load_run(folder)
++    require(run["profile"] == "min" and run["variant"] == "unroll" and run["colblock"] == 1
++            and run["memory64"] == run["slsqp_unroll"] == 1, "Expected optimized minimal long run")
++    budget = clock_hz * run["sample_period_s"]
++    steps = [dict(k=r["k"], cycles=r["cycles"], time_ms=1000*r["cycles"]/clock_hz,
++                  over_budget=r["cycles"] > budget, solver_status=r["solver_status"],
++                  is_feasible=r["is_feasible"]) for r in rows]
++    return dict(status="PASS", clock_hz=clock_hz, cycle_budget=budget, steps=steps,
++                max_observed_step=max(steps, key=lambda r:r["cycles"]),
++                min_observed_cycles=min(r["cycles"] for r in rows),
++                mean_observed_cycles=sum(r["cycles"] for r in rows)/len(rows),
++                over_budget_steps=[r["k"] for r in steps if r["over_budget"]],
++                solver_error_steps=[r["k"] for r in rows if r["solver_status"] < 0],
++                infeasible_steps=[r["k"] for r in rows if not r["is_feasible"]],
++                note="Observed maximum for this trajectory only, not a WCET bound. Clock is a reporting assumption; plant uses fixed calendar without delay feedback.")
++
++
++def save_report(out, name, report):
++    write_json(out / f"{name}.json", report)
++    with (out / f"{name}.csv").open("w", newline="") as file:
++        writer = csv.DictWriter(file, fieldnames=list(report["steps"][0]))
++        writer.writeheader(); writer.writerows(report["steps"])
++
++
++def main():
++    p = argparse.ArgumentParser(description=__doc__)
++    p.add_argument("results", type=Path)
++    p.add_argument("--suite", choices=("short", "long", "all"), default="all")
++    p.add_argument("--clock-hz", type=int, default=625000000)
++    p.add_argument("--out", type=Path, required=True)
++    args = p.parse_args()
++    args.out.mkdir(parents=True, exist_ok=False)
++    if args.suite in ("short", "all"):
++        save_report(args.out, "profiling", compare(args.results/"rvv-min", args.results/"rvv-detail", args.clock_hz))
++        save_report(args.out, "variants", compare_variants(args.results/"scalar-min",
++                    args.results/"rvv-no-colblock-min", args.results/"rvv-min", args.clock_hz))
++    if args.suite in ("long", "all"):
++        save_report(args.out, "long", summarize_long(args.results/"rvv-long-min", args.clock_hz))
++    print(json.dumps(dict(status="PASS", reports=str(args.out)), indent=2))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/ara_study_cases.json b/scripts/ara_study_cases.json
+new file mode 100644
+index 0000000..0104a72
+--- /dev/null
++++ b/scripts/ara_study_cases.json
+@@ -0,0 +1,62 @@
++{
++  "schema": 1,
++  "long_steps": 20,
++  "historical_target_k": 19,
++  "historical_evidence": [
++    {
++      "path": "Resultados_hector/extraidos/R-SHARC-FPGA/build/profiling/cartpole-hpm-64-20261116-111307/cartpole-rtl-64/capture.json",
++      "sha256": "117b74f71f471b5c298acd1940164e1c375f46b8952a93f67a01ce476b64a77d",
++      "steps": 64,
++      "top": [
++        {
++          "k": 19,
++          "cycles": 199984350
++        },
++        {
++          "k": 4,
++          "cycles": 199983221
++        },
++        {
++          "k": 5,
++          "cycles": 199981735
++        },
++        {
++          "k": 3,
++          "cycles": 175439208
++        },
++        {
++          "k": 44,
++          "cycles": 175437912
++        }
++      ]
++    },
++    {
++      "path": "Resultados_hector/extraidos/R-SHARC-FPGA-B/build/verilator/cartpole/64/results/capture.json",
++      "sha256": "117b74f71f471b5c298acd1940164e1c375f46b8952a93f67a01ce476b64a77d",
++      "steps": 64,
++      "top": [
++        {
++          "k": 19,
++          "cycles": 199984350
++        },
++        {
++          "k": 4,
++          "cycles": 199983221
++        },
++        {
++          "k": 5,
++          "cycles": 199981735
++        },
++        {
++          "k": 3,
++          "cycles": 175439208
++        },
++        {
++          "k": 44,
++          "cycles": 175437912
++        }
++      ]
++    }
++  ],
++  "rationale": "A/B maximum at k=19; k=4 and k=5 are almost tied. Run k=0..19 to preserve the controller and plant history. Ranking is scalar historical evidence, not a prediction of the vector maximum."
++}
+diff --git a/scripts/patches/README_ARA_PRECISION.md b/scripts/patches/README_ARA_PRECISION.md
+index ca3cf4d..80089c6 100644
+--- a/scripts/patches/README_ARA_PRECISION.md
++++ b/scripts/patches/README_ARA_PRECISION.md
+@@ -6,6 +6,12 @@ COLBLOCK, desenrollamiento de SLSQP y `memory64`. La única diferencia solicitad
+ es la instrumentación. Se conserva el calendario fijo y la referencia x86 de la
+ campaña anterior; no se realimenta el tiempo medido a la planta.
+ 
++La ampliación de esta campaña añade dos comparaciones mínimas (escalar con
++desenrollamiento/memory64 y DOT/AXPY RVV sin COLBLOCK) y una ejecución mínima
++de 20 pasos. El lanzador conjunto, casos, contadores y límites están descritos
++en [README_ARA_STUDY.md](README_ARA_STUDY.md). El modo `min` admite esas variantes;
++`detail` sigue reservado al RVV completo de dos pasos.
++
+ ## Medidas que enviará cada ejecución
+ 
+ | Configuración | MPC completo | Regiones internas |
+diff --git a/scripts/patches/README_ARA_STUDY.md b/scripts/patches/README_ARA_STUDY.md
+new file mode 100644
+index 0000000..36b2ee7
+--- /dev/null
++++ b/scripts/patches/README_ARA_STUDY.md
+@@ -0,0 +1,132 @@
++# Campaña de seguimiento: variantes de software y pasos costosos en ARA
++
++Preparada el 2026-12-01. Se añaden las comparaciones de software y la trayectoria
++larga a la pareja mínima/detallada ya preparada. No se ha ejecutado esta campaña
++en el RTL de Héctor.
++
++## Casos y contadores
++
++Todos los casos usan desenrollamiento de SLSQP, `memory64`, el mismo modelo de
++ARA de 2 lanes, planta, configuración y calendario fijo. El reloj de 625 MHz se
++usa únicamente al convertir ciclos a tiempo en los informes.
++
++| Directorio | Pasos | RVV DOT/AXPY | COLBLOCK | Medidas |
++|---|---|---|---|---|
++| `rvv-min` | 2 | Sí | Sí | Ciclos globales; dos lecturas `mcycle` |
++| `rvv-detail` | 2 | Sí | Sí | Ciclos/instrucciones globales y de diez regiones; seis HPM globales |
++| `scalar-min` | 2 | No | No | Ciclos globales; dos lecturas `mcycle` |
++| `rvv-no-colblock-min` | 2 | Sí | No | Ciclos globales; dos lecturas `mcycle` |
++| `rvv-long-min` | 20, `k=0..19` | Sí | Sí | Ciclos globales por paso; dos lecturas `mcycle` por MPC |
++
++Los seis HPM de `rvv-detail` son los IDs **1, 2, 10, 14, 15 y 22**: refills de
++I-cache, misses de lectura de D-cache, predicción de saltos incorrecta, scoreboard
++lleno, frontend sin instrucción válida y señal RAW. Se leen alrededor del MPC
++completo, **no por bucle**. Las diez regiones y los límites de interpretación
++siguen siendo los de [README_ARA_PRECISION.md](README_ARA_PRECISION.md).
++
++Los cuatro modos mínimos no leen `minstret` ni HPM ni acumulan regiones. En el
++JSON se informa `instret: null` y eventos/regiones vacíos. Conservan la frontera
++común de finalización `vlenb; fence rw,rw`, específica del ARA fijado. El arranque
++del caso escalar habilita VS para acceder a ese CSR; el ELF escalar mantiene
++RV64GC y no contiene instrucciones de cálculo ni cargas/almacenamientos RVV.
++
++## Por qué veinte pasos
++
++En los resultados A/B recibidos el máximo es **`k=19`, 199.984.350 ciclos**.
++`k=4` y `k=5` son casi iguales (199.983.221 y 199.981.735). Los dos archivos de
++captura A/B recibidos tienen el mismo hash: no se interpretan como evidencia
++independiente. `scripts/ara_study_cases.json` conserva rutas, hashes y la selección.
++
++Se reproduce desde `k=0` hasta `k=19`, manteniendo el controlador vivo y la
++trayectoria. No se inicia directamente desde el estado físico de un paso
++intermedio. Esta selección usa el coste escalar histórico; el paso más caro
++en RVV puede ser otro. No equivale a explorar todas las condiciones iniciales
++ni a demostrar un límite de peor caso.
++
++La prueba larga genera primero una referencia x86 actual de 20 pasos. Se
++validan sus hashes, fuentes y entorno, y sus dos primeros pasos frente a la
++referencia archivada. Después se comparan todos los pasos RTL contra x86 con
++los umbrales existentes. No se ignoran diferencias del solver ni de factibilidad.
++
++## Lanzamiento en Héctor
++
++Tras recoger el commit, ejecutar en la ventana de tmux elegida:
++
++```bash
++cd ~/Repositorios/R-SHARC-FPGA
++.venv/bin/python -B scripts/run_cartpole_ara_study.py --suite all
++```
++
++Se compilan todos los ELFs y se comprueban todos los casos antes de empezar
++RTL. Las cuatro pruebas cortas se ejecutan secuencialmente; se guarda su
++resumen y a continuación se ejecuta la de 20 pasos. También se puede elegir
++`--suite short` o `--suite long`. Evitar compilaciones simultáneas de las mismas
++variantes en este checkout, pues comparten las carpetas de compilación.
++
++`--prepare-only` compila y comprueba ELFs y referencia x86 sin construir el
++runner ni lanzar RTL. No crea una ejecución reanudable: un lanzamiento normal
++usa otra carpeta nueva y vuelve a comprobar la compilación.
++
++La carpeta se anuncia como `STUDY_DIR=...`, por defecto bajo `build/ara-study/`.
++Se puede fijar con `--out build/ara-study/mi-campana`; debe ser nueva. Las rutas
++de ARA, toolchain y archivo de referencia se pueden indicar con `ARA_ROOT`,
++`RISCV_PREFIX` y `ARA_REFERENCE_ARCHIVE`, o con sus argumentos explícitos.
++La referencia archivada por defecto sigue siendo `~/plans/Implementacion_Ara_T01`.
++
++Cada prueba corta tiene un límite de **8 horas de host y 1.000 millones de
++ciclos en total**. La larga tiene un límite de **36 horas de host** y no impone
++límite de ciclos (`-c 0`), para no truncarla con el entero de 32 bits del runner.
++Son límites de parada, no predicciones. Se ajustan los de host mediante
++`--short-timeout` y `--long-timeout`, en segundos. La campaña completa puede
++consumir hasta 68 horas de simulación, más preparación; su terminación antes de
++la reunión depende del rendimiento real y de la carga de Héctor.
++
++## Resultados para la reunión
++
++- `study.json`: matriz exacta, órdenes, hashes de ELF, estado de cada prueba y selección histórica.
++- Cada caso: captura, log, contadores JSON/CSV, ELF, manifiesto, configuración y comandos de compilación.
++- `summary-short/profiling.{json,csv}`: perturbación mínima frente a detallada.
++- `summary-short/variants.{json,csv}`: reducción al añadir DOT/AXPY RVV y beneficio adicional de COLBLOCK, por paso y agregados.
++- `summary-long/long.{json,csv}`: ciclos por paso, máximo observado, pasos que superan los 62.500.000 ciclos a 625 MHz, errores del solver y factibilidad.
++- `reference/`: referencia x86 actual de la prueba larga y su manifiesto.
++
++Las comparaciones cortas exigen resultados matemáticos exactos entre variantes,
++mismo runner, calendario, entorno y referencia. Si fallan, se conservan las
++capturas para revisar la causa antes de atribuir una aceleración. Los porcentajes
++de reducción son condicionales a las otras optimizaciones activadas; no se suman.
++El resumen corto queda guardado antes de empezar la prueba larga.
++
++`PASS` significa ejecución y validación correctas. El informe del periodo de
++muestreo y el estado del solver se consultan por separado. El máximo observado
++en 20 pasos no es una demostración de WCET ni de estabilidad del lazo con retardos.
++
++## Cambios mínimos y registro
++
++- `Makefile`: permite profiling mínimo escalar; mantiene las restricciones de `detail`.
++- `build_cartpole_ara_rvv.sh`: añade `scalar-unroll`, permite desactivar COLBLOCK y separa sus artefactos; habilita VS para la frontera común.
++- `run_cartpole_ara_rvv.py`: valida las variantes nuevas y admite una referencia x86 actual para más de dos pasos. Añade COLBLOCK y desenrollamiento explícitos al manifiesto.
++- `compare_ara_precision.py`: comparte la validación de evidencias con el nuevo comparador y verifica la configuración de COLBLOCK.
++- `run_cartpole_ara_study.py`, `compare_ara_study.py` y `ara_study_cases.json`: preparación, ejecución secuencial y comparación de la matriz.
++- `tests/ara_precision/test_study.py`: validación de la matriz, configuraciones incompatibles, referencias, plazos y diagnóstico del solver.
++
++Los cambios nuevos desde `a3ef4c6` están registrados en `ara-study.patch`.
++`makefile.patch` se actualiza contra su base histórica. El parche anterior
++`ara-precision.patch` sigue documentando la primera etapa; no se aplica de nuevo
++al recoger los commits por Git.
++
++## Validación local
++
++Compilan los cinco ELF bare-metal; se comprueban ISA, mailbox, símbolos y ventana
++de precarga. Los cuatro modos mínimos contienen exactamente dos lecturas de
++`mcycle` y ninguna de instrucciones/HPM. Pasan siete pruebas del puente,
++comparadores y selección de casos; también la exportación JSON/CSV con datos de
++prueba. DOT/AXPY sin COLBLOCK supera 4.496.162 comprobaciones matemáticas exactas
++en Spike. Una prueba independiente verifica en Spike el arranque escalar con VS
++y acceso al CSR de la frontera común; esto no valida la sincronización temporal
++de ARA.
++
++Se genera la referencia x86 de 20 pasos y se comprueba su prefijo con la captura
++x86 recibida. Para esta comprobación local se reconstruyó un archivo de prueba
++con esa captura y los umbrales de las comparaciones recibidas: el archivo original
++`Implementacion_Ara_T01` y el modelo RTL permanecen en Héctor. El lanzamiento allí
++comprueba el archivo original y el runner antes de iniciar las simulaciones.
+diff --git a/tests/ara_precision/test_study.py b/tests/ara_precision/test_study.py
+new file mode 100644
+index 0000000..75cdd20
+--- /dev/null
++++ b/tests/ara_precision/test_study.py
+@@ -0,0 +1,121 @@
++"""Validate the experiment matrix and prevent misleading attribution of speedups."""
++import copy
++import json
++from pathlib import Path
++import sys
++import tempfile
++import unittest
++from unittest.mock import patch
++
++ROOT = Path(__file__).resolve().parents[2]
++sys.path.insert(0, str(ROOT / "scripts"))
++from compare_ara_study import compare_variants, summarize_long
++from run_cartpole_ara_study import study_cases
++from run_cartpole_ara_rvv import load_reference, variant_settings
++from run_closed_loop import sha, write_json
++
++
++def make_run(folder, variant, colblock, cycles):
++    folder.mkdir()
++    rvv, unroll, _, _ = variant_settings(variant, colblock)
++    profiles = [dict(schema=5, mode="min", k=k, cycles=c, instret=None, events={}, regions={})
++                for k, c in enumerate(cycles)]
++    rows = [dict(k=k, t_start=k*0.1, t_end=(k+1)*0.1,
++                 x_start=[0.0]*4, x_end=[0.0]*4, u_controller=[0.0], u_applied_start=[0.0],
++                 w_start=[0.0], solver_status=3, is_feasible=True, cost_available=True, cost=1.0,
++                 heap_peak=0, heap_capacity=1024, cycles=c, instret=0) for k, c in enumerate(cycles)]
++    write_json(folder/"capture.json", dict(schema=1, controller="cartpole", complete=True, steps=rows))
++    write_json(folder/"counters.json", dict(schema=5, steps=profiles))
++    (folder/"console.log").write_text("".join("RSHARC_ARA_PROFILE_V1 "+json.dumps(p)+"\n" for p in profiles))
++    (folder/"cartpole.elf").write_bytes(b"fixture ELF")
++    (folder/"build-manifest.txt").write_text("fixture manifest\n")
++    write_json(folder/"run.json", dict(status="PASS", profile="min", variant=variant, rvv=rvv,
++               colblock=colblock, slsqp_unroll=unroll, memory64=1, steps=len(rows),
++               capture_sha256=sha(folder/"capture.json"), layout=dict(elf_sha256=sha(folder/"cartpole.elf")),
++               build_manifest_sha256=sha(folder/"build-manifest.txt"), runner_sha256="same runner",
++               python_environment={}, reference_sha256="same reference", control_calendar="fixed", sample_period_s=0.1))
++
++
++class StudyTest(unittest.TestCase):
++    def test_matrix_controls_all_other_optimizations(self):
++        cases = study_cases("all")
++        self.assertEqual(len(cases), 5)
++        self.assertEqual(len(study_cases("short")), 4)
++        self.assertEqual(len(study_cases("long")), 1)
++        for case in cases:
++            rvv, unroll, colblock, name = variant_settings(case["variant"], case["colblock"])
++            self.assertEqual(unroll, 1)
++            if case["name"] == "scalar-min":
++                self.assertFalse(rvv); self.assertEqual(name, "scalar-unroll")
++            if case["name"] == "rvv-no-colblock-min":
++                self.assertTrue(rvv); self.assertEqual(colblock, 0)
++                self.assertEqual(name, "rvv-unroll-no-colblock")
++        self.assertEqual(cases[-1]["steps"], 20)
++        self.assertEqual(cases[-1]["profile"], "min")
++        with self.assertRaises(ValueError):
++            variant_settings("scalar-unroll", 1)
++
++    def test_ablation_and_wrong_configuration_rejected(self):
++        with tempfile.TemporaryDirectory() as name:
++            a, b, c = [Path(name)/label for label in ("scalar", "dot", "full")]
++            make_run(a, "scalar-unroll", 0, [10000, 20000])
++            make_run(b, "unroll", 0, [5000, 10000])
++            make_run(c, "unroll", 1, [4000, 8000])
++            report = compare_variants(a, b, c, 625000000)
++            self.assertEqual(report["full_speedup_vs_scalar"], 2.5)
++            self.assertAlmostEqual(report["dot_axpy_reduction_percent"], 50.0)
++            self.assertAlmostEqual(report["colblock_additional_reduction_percent"], 20.0)
++            path = b/"run.json"; manifest = json.loads(path.read_text())
++            manifest["memory64"] = 0; write_json(path, manifest)
++            with self.assertRaisesRegex(ValueError, "Ablation requires"):
++                compare_variants(a, b, c, 625000000)
++            manifest["memory64"] = 1; manifest["runner_sha256"] = "different runner"; write_json(path, manifest)
++            with self.assertRaisesRegex(ValueError, "Different runner_sha256"):
++                compare_variants(a, b, c, 625000000)
++
++    def test_long_deadlines_and_solver_diagnostics(self):
++        with tempfile.TemporaryDirectory() as name:
++            folder = Path(name)/"long"
++            make_run(folder, "unroll", 1, [60000000]*19+[70000000])
++            path = folder/"capture.json"; capture = json.loads(path.read_text())
++            capture["steps"][5]["solver_status"] = -1
++            capture["steps"][6]["is_feasible"] = False; write_json(path, capture)
++            manifest_path = folder/"run.json"; manifest = json.loads(manifest_path.read_text())
++            manifest["capture_sha256"] = sha(path); write_json(manifest_path, manifest)
++            report = summarize_long(folder, 625000000)
++            self.assertEqual(report["max_observed_step"]["k"], 19)
++            self.assertEqual(report["over_budget_steps"], [19])
++            self.assertEqual(report["solver_error_steps"], [5])
++            self.assertEqual(report["infeasible_steps"], [6])
++            manifest["clock_hz"] = 625000000; write_json(manifest_path, manifest)
++            with self.assertRaisesRegex(ValueError, "Latency feedback"):
++                summarize_long(folder, 625000000)
++
++    def test_long_reference_requires_matching_archived_prefix(self):
++        with tempfile.TemporaryDirectory() as name:
++            root = Path(name); fixture = root/"referencias/F2-x86"
++            fixture.mkdir(parents=True); (root/"planta").mkdir()
++            rows = [dict(k=k, t_start=k*0.1, t_end=(k+1)*0.1, x_start=[0.0]*4, x_end=[0.0]*4,
++                         u_controller=[0.0], u_applied_start=[0.0], w_start=[0.0], solver_status=3,
++                         is_feasible=True, cost_available=True, cost=1.0, heap_peak=0, heap_capacity=0)
++                    for k in range(20)]
++            capture = fixture/"capture.json"
++            write_json(capture, dict(schema=1, controller="cartpole", complete=True, steps=rows[:2]))
++            for path in ("src/dynamics/cartpole.py", "src/dynamics/base.py", "src/cartpole/config.json"):
++                (root/"planta"/Path(path).name).write_bytes((ROOT/path).read_bytes())
++            write_json(root/"manifest.json", dict(archivos_sha256={"referencias/F2-x86/capture.json":sha(capture)},
++                       cartpole=dict(umbrales=dict(identicos=["k", "solver_status"], max_abs={"cost":1e-5})) ))
++            with self.assertRaisesRegex(ValueError, "require --reference"):
++                load_reference(root, 20)
++            with patch("run_cartpole_ara_rvv.checked_capture", return_value=rows) as checked:
++                _, got, _ = load_reference(root, 20, root/"extended.json")
++                self.assertEqual(len(got), 20)
++                checked.assert_called_once_with(root/"extended.json", 20, "cartpole")
++            changed = copy.deepcopy(rows); changed[0]["cost"] = 10.0
++            with patch("run_cartpole_ara_rvv.checked_capture", return_value=changed):
++                with self.assertRaisesRegex(ValueError, "disagrees"):
++                    load_reference(root, 20, root/"extended.json")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/ara_precision/scalar_boundary.c b/tests/ara_precision/scalar_boundary.c
+new file mode 100644
+index 0000000..33a85bc
+--- /dev/null
++++ b/tests/ara_precision/scalar_boundary.c
+@@ -0,0 +1,13 @@
++/* Functional check: scalar code can use the shared CSR boundary on vector hardware. */
++#include "cva6_profile.h"
++
++__attribute__((section(".tohost"), aligned(64))) volatile uint64_t tohost = 0;
++__attribute__((section(".tohost"), aligned(64))) volatile uint64_t fromhost = 0;
++
++int main(void)
++{
++    const uint64_t begin = cp_ara_cycle();
++    __asm__ volatile("nop" ::: "memory");
++    const uint64_t end = cp_ara_cycle();
++    return end <= begin;
++}
+diff --git a/tests/ara_precision/check_scalar_boundary.sh b/tests/ara_precision/check_scalar_boundary.sh
+new file mode 100644
+index 0000000..24501bf
+--- /dev/null
++++ b/tests/ara_precision/check_scalar_boundary.sh
+@@ -0,0 +1,16 @@
++#!/usr/bin/env bash
++# Spike validates CSR accessibility/VS setup, not Ara timing or completion semantics.
++set -euo pipefail
++root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
++cd "$root"
++prefix="${RISCV_PREFIX:-riscv64-unknown-elf}"
++spike="${SPIKE:-spike}"
++out="$root/build/ara-precision-check/scalar-boundary"
++mkdir -p "$out"
++"$prefix-gcc" -march=rv64gc -mabi=lp64d -mcmodel=medany -O2 -Isrc/common \
++  -DRSHARC_ARA_PROFILE=1 -c tests/ara_precision/scalar_boundary.c -o "$out/main.o"
++"$prefix-g++" -march=rv64gc -mabi=lp64d -mcmodel=medany -O2 -nostdlib -static \
++  -DRSHARC_ARA_ENABLE_VECTOR=1 -Wl,--gc-sections -Wl,-T,src/baremetal/linker.ld \
++  src/ara/start.S src/baremetal/runtime.cpp "$out/main.o" -o "$out/check.elf"
++"$spike" --isa=rv64gcv_zicntr_zvl256b --priv=m -m0x80000000:0x10000000 "$out/check.elf"
++printf '%s\n' 'SCALAR_ARA_BOUNDARY PASS (functional only)'

@@ -60,8 +60,13 @@ $(error CARTPOLE_ARA_PROFILE debe ser none, min o detail)
 endif
 ARA_PROFILE_ID := $(if $(filter min,$(CARTPOLE_ARA_PROFILE)),1,$(if $(filter detail,$(CARTPOLE_ARA_PROFILE)),2,0))
 ifneq ($(CARTPOLE_ARA_PROFILE),none)
-ifneq ($(PROFILE):$(CARTPOLE_RVV),verilator:1)
-$(error El profiling preciso requiere PROFILE=verilator CARTPOLE_RVV=1 y el runner Ara)
+ifneq ($(PROFILE),verilator)
+$(error El profiling preciso requiere PROFILE=verilator y el runner Ara)
+endif
+ifeq ($(CARTPOLE_ARA_PROFILE),detail)
+ifneq ($(CARTPOLE_RVV):$(CARTPOLE_COLBLOCK),1:1)
+$(error El perfil Ara detail requiere RVV y COLBLOCK; min admite tambien escalar y DOT/AXPY)
+endif
 endif
 ifneq ($(CARTPOLE_PROFILE_REGIONS),$(if $(filter min,$(CARTPOLE_ARA_PROFILE)),off,rvv))
 $(error El perfil Ara min requiere regiones off; detail requiere regiones rvv)
@@ -223,6 +228,7 @@ help:
 	  '          CARTPOLE_SLSQP_UNROLL=0|1 controla desenrollamiento solo en SLSQP (defecto 1).' \
 	  '          CARTPOLE_PROFILE_REGIONS=rvv mide ciclos/instrucciones por ruta de H12 en Ara, con o sin RVV.' \
 	  '          CARTPOLE_ARA_PROFILE=min|detail compara sondas en Ara; ver scripts/patches/README_ARA_PRECISION.md.' \
+	  '.venv/bin/python scripts/run_cartpole_ara_study.py --suite all   Cuatro pruebas cortas y una de 20 pasos en Ara.' \
 	  'make check-cartpole-rvv            Validar kernels y H12 en Spike RVV (VLEN=256).' \
 	  'make check-cartpole-memory64       Validar memoria en host y Spike RV64GC.' \
 	  'make clean                        Borrar el BUILD_DIR seleccionado.' \

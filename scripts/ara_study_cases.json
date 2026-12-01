@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "long_steps": 20,
+  "historical_target_k": 19,
+  "historical_evidence": [
+    {
+      "path": "Resultados_hector/extraidos/R-SHARC-FPGA/build/profiling/cartpole-hpm-64-20261116-111307/cartpole-rtl-64/capture.json",
+      "sha256": "117b74f71f471b5c298acd1940164e1c375f46b8952a93f67a01ce476b64a77d",
+      "steps": 64,
+      "top": [
+        {
+          "k": 19,
+          "cycles": 199984350
+        },
+        {
+          "k": 4,
+          "cycles": 199983221
+        },
+        {
+          "k": 5,
+          "cycles": 199981735
+        },
+        {
+          "k": 3,
+          "cycles": 175439208
+        },
+        {
+          "k": 44,
+          "cycles": 175437912
+        }
+      ]
+    },
+    {
+      "path": "Resultados_hector/extraidos/R-SHARC-FPGA-B/build/verilator/cartpole/64/results/capture.json",
+      "sha256": "117b74f71f471b5c298acd1940164e1c375f46b8952a93f67a01ce476b64a77d",
+      "steps": 64,
+      "top": [
+        {
+          "k": 19,
+          "cycles": 199984350
+        },
+        {
+          "k": 4,
+          "cycles": 199983221
+        },
+        {
+          "k": 5,
+          "cycles": 199981735
+        },
+        {
+          "k": 3,
+          "cycles": 175439208
+        },
+        {
+          "k": 44,
+          "cycles": 175437912
+        }
+      ]
+    }
+  ],
+  "rationale": "A/B maximum at k=19; k=4 and k=5 are almost tied. Run k=0..19 to preserve the controller and plant history. Ranking is scalar historical evidence, not a prediction of the vector maximum."
+}

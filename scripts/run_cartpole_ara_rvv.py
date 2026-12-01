@@ -14,7 +14,7 @@ import time
 from types import SimpleNamespace
 
 sys.dont_write_bytecode = True
-from run_closed_loop import (decode_cartpole, execute_pair, python_environment,
+from run_closed_loop import (checked_capture, decode_cartpole, execute_pair, python_environment,
                              require, sha, write_json)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,7 +31,7 @@ DETAIL_REGIONS = REGIONS + ("colblock_accum", "colblock_update")
 PROFILE_PREFIX = "RSHARC_ARA_PROFILE_V1 "
 
 
-def load_reference(archive):
+def load_reference(archive, steps=REFERENCE_STEPS, reference=None):
     manifest = json.loads((archive / "manifest.json").read_text())
     path = archive / "referencias/F2-x86/capture.json"
     require(sha(path) == manifest["archivos_sha256"][str(path.relative_to(archive))],
@@ -40,7 +40,26 @@ def load_reference(archive):
         reference_source = archive / "planta" / Path(src).name
         require(sha(ROOT / src) == sha(reference_source),
                 f"Plant source differs from x86 reference: {src}")
-    return path, decode_cartpole(path, REFERENCE_STEPS), manifest["cartpole"]["umbrales"]
+    rules = manifest["cartpole"]["umbrales"]
+    archived = decode_cartpole(path, REFERENCE_STEPS)
+    if reference is not None:
+        rows = checked_capture(reference, steps, "cartpole")
+        require(compare_rows(rows[:REFERENCE_STEPS], archived, rules)["status"] == "PASS",
+                "Extended reference disagrees with the archived first two steps")
+        return reference.resolve(), rows, rules
+    require(steps == REFERENCE_STEPS, "More than two fixed-calendar steps require --reference from a current x86 run")
+    return path, archived, rules
+
+
+def variant_settings(variant, colblock=None):
+    rvv = variant not in ("baseline", "scalar-unroll")
+    unroll = variant in ("unroll", "scalar-unroll")
+    colblock = int(rvv) if colblock is None else colblock
+    require(colblock in (0, 1) and (not colblock or rvv), "COLBLOCK requires RVV")
+    name = f"rvv-{variant}" if rvv else variant
+    if rvv and not colblock:
+        name += "-no-colblock"
+    return rvv, int(unroll), colblock, name
 
 
 def compare_rows(rows, reference, rules):
@@ -68,14 +87,13 @@ def compare_rows(rows, reference, rules):
                 limits=rules["max_abs"], exact_fields=rules["identicos"], failures=failures)
 
 
-def check_elf(elf, prefix, variant, memory64, steps, profile="none"):
+def check_elf(elf, prefix, variant, memory64, steps, profile="none", colblock=None):
     record = (elf.parent / "build-manifest.txt").read_text()
-    unroll = int(variant == "unroll")
-    rvv = variant != "baseline"
+    rvv, unroll, colblock, _ = variant_settings(variant, colblock)
     build_variant = f"rvv-{variant}" if rvv else variant
     settings = dict(line.split("=", 1) for line in record.splitlines() if "=" in line)
     required = dict(variant=build_variant, SLSQP_UNROLL=str(unroll), steps=str(steps),
-                    CARTPOLE_RVV=str(int(rvv)), CARTPOLE_COLBLOCK=str(int(rvv)),
+                    CARTPOLE_RVV=str(int(rvv)), CARTPOLE_COLBLOCK=str(colblock),
                     CARTPOLE_MEMORY64=str(memory64), profile_regions="off" if profile == "min" else "rvv",
                     region_schema=str(SCHEMA if profile == "none" else 5), profile_group="A")
     if profile != "none":
@@ -219,24 +237,23 @@ def run(args):
     require(args.timeout > 0 and 0 <= args.max_cycles <= 2**31 - 1, "Invalid simulation limits")
     require(1 <= args.steps <= 64, "Steps must be between 1 and 64")
     delayed = args.clock_hz is not None
-    require(args.profile == "none" or (not delayed and args.steps == 2 and args.variant == "unroll"),
-            "Precision comparison uses two fixed-calendar steps of the unrolled RVV variant")
+    rvv, unroll, colblock, build_variant = variant_settings(args.variant, args.colblock)
+    require(args.profile == "none" or not delayed,
+            "Precision studies use fixed calendar; clock conversion belongs to the report")
+    require(args.profile != "detail" or (args.variant == "unroll" and colblock == 1 and args.steps == 2),
+            "Detailed precision profiling uses two steps with unrolled RVV and COLBLOCK")
     if delayed:
         require(args.clock_hz > 0, "Invalid target clock frequency")
-    else:
-        require(args.steps == REFERENCE_STEPS, "Only the two-step fixed-calendar reference is available")
-    rvv = args.variant != "baseline"
     memory64 = int(rvv) if args.memory64 is None else args.memory64
-    build_variant = f"rvv-{args.variant}" if rvv else args.variant
     suffix = "" if memory64 else "-no-memory64"
     require(args.profile == "none" or memory64 == 1, "Precision comparison requires memory64=1")
     profile_suffix = "profiled" if args.profile == "none" else f"precision-{args.profile}"
     build = ROOT / "build" / f"ara-cartpole-{build_variant}-{profile_suffix}{suffix}"
     elf = build / "ara" / str(args.steps) / "cartpole.elf"
-    layout = check_elf(elf, args.riscv_prefix, args.variant, memory64, args.steps, args.profile)
+    layout = check_elf(elf, args.riscv_prefix, args.variant, memory64, args.steps, args.profile, colblock)
     runner = check_runner(args.ara_root.resolve(), args.profile)
     if not delayed:
-        ref_path, reference, rules = load_reference(args.archive)
+        ref_path, reference, rules = load_reference(args.archive, args.steps, args.reference)
     config = json.loads((ROOT / "src/cartpole/config.json").read_text())
     period = Fraction(str(config["system_parameters"]["sample_time"]))
     require(period > 0, "Invalid sample period")
@@ -257,7 +274,8 @@ def run(args):
                 f"Ara did not report the expected preload range: {completed.stdout}{completed.stderr}")
         if not delayed:
             require(compare_rows(reference, reference, rules)["status"] == "PASS", "Invalid reference rules")
-        print(json.dumps(dict(status="READY", variant=args.variant, rvv=rvv, memory64=memory64, profile=args.profile, layout=layout,
+        print(json.dumps(dict(status="READY", variant=args.variant, rvv=rvv, colblock=colblock, slsqp_unroll=unroll,
+                              memory64=memory64, profile=args.profile, layout=layout,
                               steps=args.steps, clock_hz=args.clock_hz, sample_period_s=float(period),
                               command=command, reference=None if delayed else str(ref_path),
                               python_environment=deps), indent=2))
@@ -267,7 +285,8 @@ def run(args):
     out = args.out.resolve()
     plant_command = [sys.executable, "-B", str(ROOT / "scripts/run_closed_loop.py"),
                      "plant", "--controller", "cartpole", "--steps", str(args.steps), "--out", str(out)]
-    manifest = dict(status="RUNNING", variant=args.variant, rvv=rvv, memory64=memory64, profile=args.profile,
+    manifest = dict(status="RUNNING", variant=args.variant, rvv=rvv, colblock=colblock, slsqp_unroll=unroll,
+                    memory64=memory64, profile=args.profile,
                     mode="ara-verilator", steps=args.steps, max_cycles=args.max_cycles,
                     command=command, plant_command=plant_command, layout=layout,
                     runner_sha256=sha(runner), timeout_seconds=args.timeout,
@@ -315,6 +334,8 @@ def run(args):
                     row["heap_capacity"] == layout["heap_capacity"], "Counter or heap mismatch")
         save_profiles(out, profiles)
         manifest.update(execution_status="PASS", captured_steps=len(profiles), capture_sha256=sha(capture))
+        manifest.update(solver_error_steps=[r["k"] for r in rows if r["solver_status"] < 0],
+                        infeasible_steps=[r["k"] for r in rows if not r["is_feasible"]])
         if delayed:
             write_json(out / "delay-summary.json", delay_summary(rows, args.clock_hz, period))
         else:
@@ -336,7 +357,8 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--variant", required=True, choices=("baseline", "no-unroll", "unroll"))
+    parser.add_argument("--variant", required=True, choices=("baseline", "scalar-unroll", "no-unroll", "unroll"))
+    parser.add_argument("--colblock", type=int, choices=(0, 1), help="default: enabled only for RVV")
     parser.add_argument("--profile", choices=("none", "min", "detail"), default="none")
     parser.add_argument("--memory64", type=int, choices=(0, 1), help="default: 0 for baseline, 1 for RVV")
     parser.add_argument("--out", type=Path)
@@ -348,6 +370,7 @@ def main():
     parser.add_argument("--max-cycles", type=int, default=1000000000, help="Verilator cycle cap; 0 disables it")
     parser.add_argument("--ara-root", type=Path, default=ROOT.parent / "ara-34bd3bc")
     parser.add_argument("--archive", type=Path, default=Path.home() / "plans/Implementacion_Ara_T01")
+    parser.add_argument("--reference", type=Path, help="current x86 capture, required for fixed-calendar runs longer than two steps")
     parser.add_argument("--riscv-prefix", default=os.environ.get("RISCV_PREFIX", str(
         ROOT.parent / "R-SHARC-embedded-acc/compiles/toolchains/riscv64-unknown-elf-medany/bin/riscv64-unknown-elf")))
     try:

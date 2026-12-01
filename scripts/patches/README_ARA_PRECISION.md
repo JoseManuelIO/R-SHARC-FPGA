@@ -6,6 +6,12 @@ COLBLOCK, desenrollamiento de SLSQP y `memory64`. La única diferencia solicitad
 es la instrumentación. Se conserva el calendario fijo y la referencia x86 de la
 campaña anterior; no se realimenta el tiempo medido a la planta.
 
+La ampliación de esta campaña añade dos comparaciones mínimas (escalar con
+desenrollamiento/memory64 y DOT/AXPY RVV sin COLBLOCK) y una ejecución mínima
+de 20 pasos. El lanzador conjunto, casos, contadores y límites están descritos
+en [README_ARA_STUDY.md](README_ARA_STUDY.md). El modo `min` admite esas variantes;
+`detail` sigue reservado al RVV completo de dos pasos.
+
 ## Medidas que enviará cada ejecución
 
 | Configuración | MPC completo | Regiones internas |
